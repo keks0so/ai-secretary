@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}PrivateDeskAI{% endblock %}</title>
+  <link rel="stylesheet" href="/static/vendor/pico.min.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/ws.js" defer></script>
+</head>
+<body>
+  <header class="container top-nav">
+    <nav>
+      <ul>
+        <li><strong>PrivateDeskAI</strong></li>
+      </ul>
+      <ul>
+        <li><a href="/" {% if active_nav == 'dashboard' %}aria-current="page"{% endif %}>Дашборд</a></li>
+        <li><a href="/meetings" {% if active_nav == 'meetings' %}aria-current="page"{% endif %}>Встречи</a></li>
+        <li><a href="/notes" {% if active_nav == 'notes' %}aria-current="page"{% endif %}>Заметки и задачи</a></li>
+        <li><a href="/glossary" {% if active_nav == 'glossary' %}aria-current="page"{% endif %}>Глоссарий</a></li>
+        <li><a href="/privacy" {% if active_nav == 'privacy' %}aria-current="page"{% endif %}>Аудит сети</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

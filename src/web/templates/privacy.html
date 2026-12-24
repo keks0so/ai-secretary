@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Аудит сети — PrivateDeskAI{% endblock %}
+{% block content %}
+<h2>Журнал сетевого аудита (Privacy Audit Log)</h2>
+<p>
+  Фильтр:
+  <a href="/privacy" {% if not selected_decision %}aria-current="page"{% endif %}>Все</a> ·
+  <a href="/privacy?decision=allowed" {% if selected_decision == 'allowed' %}aria-current="page"{% endif %}>Allowed</a> ·
+  <a href="/privacy?decision=blocked_offline" {% if selected_decision == 'blocked_offline' %}aria-current="page"{% endif %}>Blocked (Offline)</a>
+</p>
+
+{% if audit_rows %}
+  <table>
+    <thead>
+      <tr>
+        <th>Время</th>
+        <th>Модуль</th>
+        <th>Действие</th>
+        <th>Хост</th>
+        <th>Решение</th>
+        <th>Превью</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in audit_rows %}
+        <tr>
+          <td>{{ row.timestamp }}</td>
+          <td>{{ row.module }}</td>
+          <td>{{ row.action }}</td>
+          <td><code>{{ row.target_host }}</code></td>
+          <td><span class="badge">{{ row.decision }}</span></td>
+          <td>{{ row.payload_preview or "—" }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="muted">Исходящих сетевых запросов не зафиксировано.</p>
+{% endif %}
+{% endblock %}

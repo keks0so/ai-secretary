@@ -1,0 +1,28 @@
+<div id="action-items-list">
+  {% set items = action_items if action_items is defined else open_tasks %}
+  {% if items %}
+    {% for item in items %}
+      <div class="segment-row {% if item.status == 'done' %}done-task{% endif %}"
+           style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;">
+        <div>
+          <strong>{{ item.title }}</strong>
+          {% if item.assignee %}<span class="muted"> · @{{ item.assignee }}</span>{% endif %}
+          {% if item.due_date %}<span class="muted"> · до {{ item.due_date }}</span>{% endif %}
+          <span class="badge">{{ item.priority }}</span>
+        </div>
+        {% if item.status != 'done' %}
+          <button class="outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;"
+                  hx-patch="/api/action-items/{{ item.id }}"
+                  hx-vals='{"status": "done"}'
+                  hx-target="#action-items-list" hx-swap="outerHTML">
+            Готово
+          </button>
+        {% else %}
+          <span class="badge ok">done</span>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Активных задач нет.</p>
+  {% endif %}
+</div>

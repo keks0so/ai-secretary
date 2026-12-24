@@ -1,0 +1,32 @@
+<div id="glossary-list">
+  {% if terms %}
+    <table>
+      <thead>
+        <tr>
+          <th>Термин</th>
+          <th>Искажения (aliases)</th>
+          <th>Категория</th>
+          <th>Описание</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for term in terms %}
+          <tr>
+            <td><strong>{{ term.canonical }}</strong></td>
+            <td>{{ term.aliases | join(", ") if term.aliases else "—" }}</td>
+            <td><span class="badge">{{ term.category }}</span></td>
+            <td>{{ term.description or "—" }}</td>
+            <td>
+              <button class="secondary outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;"
+                      hx-delete="/api/glossary/{{ term.id }}"
+                      hx-target="#glossary-list" hx-swap="outerHTML">Удалить</button>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">Словарь пока пуст.</p>
+  {% endif %}
+</div>

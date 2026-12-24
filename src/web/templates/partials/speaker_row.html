@@ -1,0 +1,8 @@
+<form id="speaker-{{ speaker.speaker_key }}" class="speaker-form"
+      hx-patch="/api/meetings/{{ meeting_id }}/speakers/{{ speaker.speaker_key }}"
+      hx-target="#speaker-{{ speaker.speaker_key }}"
+      hx-swap="outerHTML">
+  <code>{{ speaker.speaker_key }}</code>
+  <input type="text" name="display_name" value="{{ speaker.display_name }}" required>
+  <button type="submit" class="outline">Сохранить</button>
+</form>

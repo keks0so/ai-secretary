@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Дашборд — PrivateDeskAI{% endblock %}
+{% block content %}
+<div hx-ext="ws" ws-connect="/ws/live?mode=htmx">
+  {% include "partials/status_bar.html" %}
+
+  <div class="grid">
+    <section>
+      <h3>Живая лента</h3>
+      <div id="live-transcript" class="live-feed">
+        {% if live_segments %}
+          {% for seg in live_segments %}
+            <div class="segment-row channel-{{ seg.channel }}">
+              <span class="ts">[{{ seg.start_ms | fmt_ms }}]</span>
+              <strong class="speaker">{{ seg.display_name }}</strong>
+              <span class="channel-tag">{{ seg.channel }}</span>:
+              {{ seg.text }}
+            </div>
+          {% endfor %}
+        {% else %}
+          <p id="live-transcript-empty" class="muted">
+            Ожидание голосовой команды или старта записи встречи…
+          </p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section>
+      <h3>Открытые задачи</h3>
+      {% include "partials/action_items_list.html" %}
+    </section>
+  </div>
+
+  <section style="margin-top: 1.5rem;">
+    <h3>Последние встречи</h3>
+    {% if recent_meetings %}
+      <table>
+        <thead>
+          <tr>
+            <th>Название</th>
+            <th>Дата</th>
+            <th>Статус</th>
+            <th>Экспорт</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in recent_meetings %}
+            <tr>
+              <td><a href="/meetings/{{ m.id }}">{{ m.title }}</a></td>
+              <td>{{ m.started_at }}</td>
+              <td><span class="badge">{{ m.status }}</span></td>
+              <td><a href="/api/meetings/{{ m.id }}/export.md">.md</a></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="muted">Записанных встреч пока нет.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

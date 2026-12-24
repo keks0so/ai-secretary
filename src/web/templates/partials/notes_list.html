@@ -1,0 +1,24 @@
+<div id="notes-list">
+  {% if notes %}
+    {% for note in notes %}
+      <article>
+        <header style="display: flex; justify-content: space-between; align-items: center;">
+          <strong>{{ note.title }}</strong>
+          <button class="secondary outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;"
+                  hx-delete="/api/notes/{{ note.id }}"
+                  hx-target="#notes-list" hx-swap="outerHTML">Удалить</button>
+        </header>
+        <p>{{ note.content }}</p>
+        {% if note.tags %}
+          <footer>
+            {% for tag in note.tags %}
+              <span class="badge">{{ tag }}</span>
+            {% endfor %}
+          </footer>
+        {% endif %}
+      </article>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Заметок пока нет.</p>
+  {% endif %}
+</div>

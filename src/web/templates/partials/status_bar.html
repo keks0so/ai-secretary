@@ -1,0 +1,42 @@
+<div id="status-bar" class="status-bar">
+  <div class="status-pills">
+    <span id="device-state-badge" class="badge state-{{ status.state | lower }}">
+      {{ status.state }}
+    </span>
+    <span class="badge {% if status.muted %}danger{% else %}ok{% endif %}">
+      {% if status.muted %}MIC MUTED{% else %}MIC ON{% endif %}
+    </span>
+    <span class="badge {% if status.offline %}warn{% else %}ok{% endif %}">
+      {% if status.offline %}OFFLINE{% else %}ONLINE{% endif %}
+    </span>
+    <span class="muted">
+      RAM: {{ status.models.rss_mb }} / {{ status.models.budget_mb }} МБ
+    </span>
+  </div>
+
+  <div class="control-buttons">
+    <button class="secondary outline" hx-post="/api/hardware/toggle_mute"
+            hx-target="#status-bar" hx-swap="outerHTML">
+      {% if status.muted %}Вкл. микрофон{% else %}Mute{% endif %}
+    </button>
+    <button class="secondary outline" hx-post="/api/hardware/toggle_offline"
+            hx-target="#status-bar" hx-swap="outerHTML">
+      {% if status.offline %}Выкл. Offline{% else %}Offline{% endif %}
+    </button>
+    {% if status.state == 'MEETING_RECORDING' %}
+      <button class="contrast" hx-post="/api/hardware/stop_meeting"
+              hx-target="#status-bar" hx-swap="outerHTML">
+        Стоп записи
+      </button>
+    {% else %}
+      <button hx-post="/api/hardware/start_meeting"
+              hx-target="#status-bar" hx-swap="outerHTML">
+        Начать встречу
+      </button>
+      <button class="outline" hx-post="/api/hardware/push_to_talk"
+              hx-target="#status-bar" hx-swap="outerHTML">
+        Push-to-Talk
+      </button>
+    {% endif %}
+  </div>
+</div>

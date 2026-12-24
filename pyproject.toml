@@ -1,0 +1,66 @@
+[project]
+name = "private-desk-ai"
+version = "0.1.0"
+description = "Local private AI voice assistant and meeting station (8GB RAM target, ONNX-first)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "jinja2>=3.1.4",
+    "numpy>=1.26.4",
+    "onnxruntime>=1.19.0",
+    "openwakeword>=0.6.0",
+    "piper-tts>=1.2.0",
+    "psutil>=6.0.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "python-multipart>=0.0.9",
+    "pyyaml>=6.0.2",
+    "sounddevice>=0.5.0",
+    "soundfile>=0.12.1",
+    "sqlite-vec>=0.1.6",
+    "tokenizers>=0.20.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.optional-dependencies]
+stt = [
+    "faster-whisper>=1.1.0",
+    "onnx-asr>=0.5.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["config", "main"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/brain/prompts.py" = ["E501"]
+"src/brain/tool_schemas.py" = ["E501"]

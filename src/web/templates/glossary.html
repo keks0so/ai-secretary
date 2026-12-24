@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Глоссарий — PrivateDeskAI{% endblock %}
+{% block content %}
+<h2>Словарь терминов и имён</h2>
+<p class="muted">
+  Используется пост-обработчиком для исправления искажений STT (имена сотрудников, продукты, IT-термины).
+</p>
+
+<form hx-post="/api/glossary" hx-target="#glossary-list" hx-swap="outerHTML"
+      hx-on::after-request="this.reset()">
+  <div class="grid">
+    <input type="text" name="canonical" placeholder="Правильное написание (напр. Kubernetes)" required>
+    <input type="text" name="aliases" placeholder="Искажения через запятую (кубер, кьюберниц)">
+    <select name="category">
+      <option value="term">Термин</option>
+      <option value="person">Сотрудник</option>
+      <option value="product">Продукт</option>
+      <option value="company">Компания</option>
+    </select>
+  </div>
+  <input type="text" name="description" placeholder="Краткий контекст для LLM (опционально)">
+  <button type="submit">Добавить / обновить термин</button>
+</form>
+
+{% include "partials/glossary_list.html" %}
+{% endblock %}

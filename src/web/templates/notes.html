@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Заметки и задачи — PrivateDeskAI{% endblock %}
+{% block content %}
+<article>
+  <header><strong>Поиск по локальной памяти (Гибридный RAG: FTS5 + sqlite-vec)</strong></header>
+  <form hx-get="/api/memory/search" hx-target="#rag-results" hx-swap="outerHTML">
+    <div class="grid">
+      <input type="search" name="q" placeholder="Например: О чём договорились с Иваном?">
+      <select name="source_filter">
+        <option value="all">Вся память</option>
+        <option value="meetings">Встречи</option>
+        <option value="notes">Заметки</option>
+        <option value="action_items">Задачи</option>
+      </select>
+      <button type="submit">Найти</button>
+    </div>
+  </form>
+  {% set query = "" %}
+  {% set results = [] %}
+  {% include "partials/rag_results.html" %}
+</article>
+
+<div class="grid">
+  <section>
+    <h2>Личные заметки</h2>
+    <form hx-post="/api/notes" hx-target="#notes-list" hx-swap="outerHTML"
+          hx-on::after-request="this.reset()">
+      <input type="text" name="title" placeholder="Заголовок заметки" required>
+      <textarea name="content" rows="3" placeholder="Текст заметки" required></textarea>
+      <input type="text" name="tags" placeholder="Теги через запятую (проект, идея)">
+      <button type="submit">Сохранить заметку</button>
+    </form>
+    {% include "partials/notes_list.html" %}
+  </section>
+
+  <section>
+    <h2>Задачи (Action Items)</h2>
+    <form hx-post="/api/action-items" hx-target="#action-items-list" hx-swap="outerHTML"
+          hx-on::after-request="this.reset()">
+      <input type="text" name="title" placeholder="Новая задача" required>
+      <div class="grid">
+        <input type="text" name="assignee" placeholder="Ответственный">
+        <input type="date" name="due_date">
+      </div>
+      <button type="submit">Добавить задачу</button>
+    </form>
+    {% include "partials/action_items_list.html" %}
+  </section>
+</div>
+{% endblock %}

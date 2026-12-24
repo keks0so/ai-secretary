@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local config & runtime data
+config.yaml
+.env
+data/
+models/
+*.db
+*.db-wal
+*.db-shm
+
+# macOS
+.DS_Store

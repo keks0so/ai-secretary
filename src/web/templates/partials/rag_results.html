@@ -1,0 +1,14 @@
+<div id="rag-results">
+  {% if results %}
+    {% for r in results %}
+      <div class="segment-row">
+        <span class="badge">{{ r.source_type }}</span>
+        <strong>{{ r.title }}</strong>
+        <span class="muted">(RRF {{ r.score }})</span>
+        <p style="margin: 0.25rem 0 0;">{{ r.content }}</p>
+      </div>
+    {% endfor %}
+  {% elif query %}
+    <p class="muted">По запросу «{{ query }}» ничего не найдено.</p>
+  {% endif %}
+</div>

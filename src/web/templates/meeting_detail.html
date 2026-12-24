@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}{{ meeting.title }} — PrivateDeskAI{% endblock %}
+{% block content %}
+<div style="display: flex; justify-content: space-between; align-items: center; gap: 1rem;">
+  <div>
+    <h2 style="margin-bottom: 0.25rem;">{{ meeting.title }}</h2>
+    <p class="muted">
+      {{ meeting.started_at }} · {{ (meeting.duration_sec * 1000) | fmt_ms }} ·
+      режим: <code>{{ meeting.audio_mode }}</code> ·
+      статус: <span class="badge">{{ meeting.status }}</span>
+    </p>
+  </div>
+  <a role="button" href="/api/meetings/{{ meeting.id }}/export.md">Экспорт .md</a>
+</div>
+
+{% if audio_exists %}
+<article>
+  <header><strong>Аудиозапись</strong> (клик по таймстемпу реплики перематывает плеер)</header>
+  <audio id="meeting-player" controls preload="metadata" style="width: 100%;"
+         src="/api/meetings/{{ meeting.id }}/audio"></audio>
+</article>
+{% endif %}
+
+{% if meeting.error_message %}
+<article>
+  <p><strong>Ошибка пост-обработки:</strong> {{ meeting.error_message }}</p>
+</article>
+{% endif %}
+
+{% if meeting.summary_json %}
+<article>
+  <header><strong>Протокол встречи</strong></header>
+  <p>{{ meeting.summary_json.executive_summary }}</p>
+
+  {% if meeting.summary_json.topics %}
+    <h4>Темы</h4>
+    <ul>
+      {% for t in meeting.summary_json.topics %}
+        <li><strong>{{ t.topic }}:</strong> {{ t.summary }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if meeting.summary_json.decisions %}
+    <h4>Принятые решения</h4>
+    <ul>
+      {% for d in meeting.summary_json.decisions %}
+        <li>{{ d }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if meeting.summary_json.open_questions %}
+    <h4>Открытые вопросы</h4>
+    <ul>
+      {% for q in meeting.summary_json.open_questions %}
+        <li>{{ q }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</article>
+{% endif %}
+
+<div class="grid">
+  <section>
+    <h3>Спикеры</h3>
+    {% if speakers %}
+      {% for speaker in speakers %}
+        {% set meeting_id = meeting.id %}
+        {% include "partials/speaker_row.html" %}
+      {% endfor %}
+    {% else %}
+      <p class="muted">Спикеры ещё не определены.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h3>Задачи встречи</h3>
+    {% include "partials/action_items_list.html" %}
+  </section>
+</div>
+
+<section style="margin-top: 1.5rem;">
+  <h3>Расшифровка</h3>
+  {% include "partials/transcript_list.html" %}
+</section>
+
+<script>
+function seekMeetingAudio(seconds) {
+  var player = document.getElementById("meeting-player");
+  if (!player) return;
+  player.currentTime = seconds;
+  player.play().catch(function () {});
+}
+</script>
+{% endblock %}

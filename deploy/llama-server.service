@@ -1,0 +1,15 @@
+[Unit]
+Description=PrivateDeskAI Local llama-server (Qwen3-4B Q4_K_M, 8GB Profile)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/private-desk-ai
+ExecStart=/opt/private-desk-ai/scripts/start_llama_server.sh /opt/private-desk-ai/models/Qwen3-4B-Q4_K_M.gguf
+Restart=always
+RestartSec=3
+MemoryHigh=3300M
+MemoryMax=3600M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=PrivateDeskAI Local Voice Assistant and Meeting Station
+After=network-online.target sound.target llama-server.service
+Wants=llama-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/private-desk-ai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/private-desk-ai/.venv/bin/python /opt/private-desk-ai/src/main.py --config /opt/private-desk-ai/config.yaml --with-web
+Restart=always
+RestartSec=3
+MemoryHigh=2000M
+MemoryMax=2400M
+
+[Install]
+WantedBy=multi-user.target

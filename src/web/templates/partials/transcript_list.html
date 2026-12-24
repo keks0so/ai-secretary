@@ -1,0 +1,17 @@
+<div id="transcript-list">
+  {% if segments %}
+    {% for seg in segments %}
+      <div class="segment-row channel-{{ seg.channel }}">
+        <button type="button" class="outline ts-btn"
+                onclick="seekMeetingAudio({{ (seg.start_ms / 1000.0) | round(2) }})">
+          {{ seg.start_ms | fmt_ms }}
+        </button>
+        <strong>{{ seg.display_name }}</strong>
+        <span class="channel-tag">{{ seg.channel }}</span>:
+        <span>{{ seg.text }}</span>
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Расшифровка пока пуста.</p>
+  {% endif %}
+</div>

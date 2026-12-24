@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Встречи — PrivateDeskAI{% endblock %}
+{% block content %}
+{% include "partials/status_bar.html" %}
+
+<h2>Архив встреч</h2>
+{% if meetings %}
+  <table>
+    <thead>
+      <tr>
+        <th>Название</th>
+        <th>Начало</th>
+        <th>Длительность</th>
+        <th>Режим</th>
+        <th>Статус</th>
+        <th>Протокол</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in meetings %}
+        <tr>
+          <td><a href="/meetings/{{ m.id }}"><strong>{{ m.title }}</strong></a></td>
+          <td>{{ m.started_at }}</td>
+          <td>{{ (m.duration_sec * 1000) | fmt_ms }}</td>
+          <td>{{ m.audio_mode }}</td>
+          <td><span class="badge">{{ m.status }}</span></td>
+          <td><a href="/api/meetings/{{ m.id }}/export.md">Скачать .md</a></td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="muted">Пока нет ни одной записи переговоров.</p>
+{% endif %}
+{% endblock %}

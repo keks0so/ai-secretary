@@ -1,0 +1,76 @@
+app:
+  name: "PrivateDeskAI"
+  timezone: "Europe/Moscow"
+  data_dir: "./data"
+  obsidian_export_dir: null        # Например: "/Users/me/Obsidian/Inbox"
+  memory_profile: "8gb_target"     # Целевой профиль 8 ГБ RAM
+  ram_budget_mb: 5200              # Порог предупреждения для профилировщика
+
+audio:
+  sample_rate: 16000
+  frame_ms: 32
+  mic_device: "default"            # Имя или индекс устройства sounddevice
+  loopback_device: null            # На macOS: "BlackHole 2ch" для 2-канального режима
+  output_device: "default"
+  ducking_volume: 0.15
+  vad_silence_ms: 650
+  meeting_chunk_target_sec: 25
+  meeting_chunk_max_sec: 35
+
+models:
+  wakeword:
+    engine: "openwakeword"
+    model_path: "./models/wakeword/hey_jarvis.onnx"
+    threshold: 0.55
+
+  stt:
+    engine: "parakeet_tdt_v3"      # "parakeet_tdt_v3" | "faster_whisper"
+    language: "ru"
+    parakeet_model_dir: "./models/parakeet-tdt-0.6b-v3-int8-onnx"
+    whisper_model: "large-v3-turbo"
+    device: "auto"                 # "cpu" | "cuda" | "coreml" | "auto"
+
+  diarization:
+    engine: "sortformer"           # "sortformer" | "wespeaker" | "none"
+    model_path: "./models/diar_streaming_sortformer_4spk.onnx"
+    max_speakers: 4
+    release_after_meeting: true    # Выгружать диаризатор после завершения встречи
+
+  llm:
+    base_url: "http://127.0.0.1:8081/v1"
+    model_name: "Qwen3-4B-Q4_K_M"
+    ctx_size: 8192
+    interactive_thinking: false
+    summary_thinking: false
+    max_tool_iterations: 4
+    summary_chunk_tokens: 2000
+
+  embeddings:
+    engine: "e5-small"             # "e5-small" (384d, 8GB профиль)
+    dim: 384
+    query_prefix: "query: "
+    passage_prefix: "passage: "
+    model_path: "./models/multilingual-e5-small-int8-onnx"
+
+  tts:
+    engine: "piper"                # "piper" | "silero"
+    voice_path: "./models/piper/ru_RU-dmitri-medium.onnx"
+
+integrations:
+  caldav:
+    enabled: false
+    url: ""
+    username: ""
+    password_env: "CALDAV_PASSWORD"
+  web_search:
+    enabled: true
+    provider: "duckduckgo"         # "duckduckgo" | "searxng"
+    searxng_url: ""
+  music_assistant:
+    enabled: false
+    base_url: "http://127.0.0.1:8095"
+    default_player_id: ""
+
+web:
+  host: "0.0.0.0"
+  port: 8000
