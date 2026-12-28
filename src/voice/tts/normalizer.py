@@ -26,8 +26,25 @@ _ABBREV_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bONLINE\b", re.IGNORECASE), "онлайн"),
     (re.compile(r"\bRSS\b", re.IGNORECASE), "эр эс эс"),
     (re.compile(r"\bRAM\b", re.IGNORECASE), "оперативной памяти"),
+    (re.compile(r"\bTelegram\b", re.IGNORECASE), "телеграм"),
+    (re.compile(r"\bShure\b", re.IGNORECASE), "шур"),
+    (re.compile(r"\bPython\b", re.IGNORECASE), "пайтон"),
+    (re.compile(r"\bSQLite\b", re.IGNORECASE), "эс кью лайт"),
+    (re.compile(r"\bONNX\b", re.IGNORECASE), "онникс"),
+    (re.compile(r"\bJSON\b", re.IGNORECASE), "джейсон"),
+    (re.compile(r"\bREST\b", re.IGNORECASE), "рест"),
+    (re.compile(r"\bgRPC\b", re.IGNORECASE), "джи ар пи си"),
+    (re.compile(r"\bWi-?Fi\b", re.IGNORECASE), "вай фай"),
+    (re.compile(r"\bVPN\b", re.IGNORECASE), "ви пи эн"),
+    (re.compile(r"\bGitHub\b", re.IGNORECASE), "гитхаб"),
+    (re.compile(r"\bGoogle\b", re.IGNORECASE), "гугл"),
+    (re.compile(r"\bDocker\b", re.IGNORECASE), "докер"),
+    (re.compile(r"\bAI\b"), "эй ай"),
+    (re.compile(r"\bIT\b"), "ай ти"),
 )
 
+_WIND_MS_RE = re.compile(r"(?P<val>\d+)\s*м\s*/\s*с\.?", re.IGNORECASE)
+_SPEED_KMH_RE = re.compile(r"(?P<val>\d+)\s*км\s*/\s*ч\.?", re.IGNORECASE)
 _TIME_RE = re.compile(r"\b(?P<h>[01]?\d|2[0-3]):(?P<m>[0-5]\d)\b")
 _TEMP_RANGE_RE = re.compile(
     r"(?:от\s+)?(?P<lo>[+-−]?\d+)\s*[–—-]\s*(?P<hi>[+-−]?\d+)\s*°\s*[CСcс]?",
@@ -39,7 +56,64 @@ _DATE_ISO_RE = re.compile(r"\b(?P<y>20\d{2})-(?P<m>[01]\d)-(?P<d>[0-3]\d)\b")
 _DATE_DM_RE = re.compile(r"\b(?P<d>[0-3]?\d)\.(?P<m>[01]\d)\b")
 _INTEGER_RE = re.compile(r"(?<!\w)(?P<sign>[−-])?(?P<num>\d{1,6})(?!\w)")
 _MD_RE = re.compile(r"[*_`#]+")
-_QUOTES_RE = re.compile(r'[«»"„“]')
+_QUOTES_RE = re.compile(r'[«»"„“\'`]')
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
+
+_LATIN_DIGRAPHS: tuple[tuple[str, str], ...] = (
+    ("shch", "щ"),
+    ("sch", "щ"),
+    ("zh", "ж"),
+    ("ch", "ч"),
+    ("sh", "ш"),
+    ("th", "з"),
+    ("ph", "ф"),
+    ("ck", "к"),
+    ("qu", "кв"),
+    ("oo", "у"),
+    ("ee", "и"),
+    ("ea", "и"),
+    ("ai", "ай"),
+    ("ay", "эй"),
+    ("oy", "ой"),
+    ("ya", "я"),
+    ("yo", "ё"),
+    ("yu", "ю"),
+)
+_LATIN_CHAR_MAP: dict[str, str] = {
+    "a": "а",
+    "b": "б",
+    "c": "к",
+    "d": "д",
+    "e": "е",
+    "f": "ф",
+    "g": "г",
+    "h": "х",
+    "i": "и",
+    "j": "дж",
+    "k": "к",
+    "l": "л",
+    "m": "м",
+    "n": "н",
+    "o": "о",
+    "p": "п",
+    "q": "к",
+    "r": "р",
+    "s": "с",
+    "t": "т",
+    "u": "у",
+    "v": "в",
+    "w": "в",
+    "x": "кс",
+    "y": "и",
+    "z": "з",
+}
+
+
+def _transliterate_latin_word(word: str) -> str:
+    s = word.lower()
+    for src, dst in _LATIN_DIGRAPHS:
+        s = s.replace(src, dst)
+    return "".join(_LATIN_CHAR_MAP.get(ch, ch) for ch in s)
 
 _MONTHS_GENITIVE: dict[int, str] = {
     1: "января",
@@ -87,12 +161,27 @@ def _signed_temp_to_ru(raw: str) -> str:
 
 
 def normalize_russian_for_tts(text: str) -> str:
-    """Normalize times, temperatures, dates, numbers, and abbreviations for smooth Russian TTS."""
-    out = _MD_RE.sub("", text)
+    """Normalize times, temperatures, dates, units, numbers, and Latin for smooth Russian TTS."""
+    out = _MD_RE.sub(" ", text)
     out = _QUOTES_RE.sub("", out)
+    out = out.replace("…", ".")
 
     for pattern, spoken in _ABBREV_MAP:
         out = pattern.sub(spoken, out)
+
+    def _repl_wind(m: re.Match[str]) -> str:
+        val = int(m.group("val"))
+        unit = _ru_plural(val, "метр в секунду", "метра в секунду", "метров в секунду")
+        return f"{_int_to_ru(val)} {unit}"
+
+    out = _WIND_MS_RE.sub(_repl_wind, out)
+
+    def _repl_kmh(m: re.Match[str]) -> str:
+        val = int(m.group("val"))
+        unit = _ru_plural(val, "километр в час", "километра в час", "километров в час")
+        return f"{_int_to_ru(val)} {unit}"
+
+    out = _SPEED_KMH_RE.sub(_repl_kmh, out)
 
     def _repl_time(m: re.Match[str]) -> str:
         h = int(m.group("h"))
@@ -157,8 +246,12 @@ def normalize_russian_for_tts(text: str) -> str:
         return f"{prefix}{_int_to_ru(val)}"
 
     out = _INTEGER_RE.sub(_repl_int, out)
+    out = _LATIN_WORD_RE.sub(lambda m: _transliterate_latin_word(m.group(0)), out)
 
-    # Collapse excessive whitespace and convert harsh dashes to gentle comma pauses
-    out = re.sub(r"\s+[—–-]\s+", ", ", out)
+    # Collapse slashes/symbols and convert harsh dashes to gentle comma pauses
+    out = re.sub(r"\s*[—–]\s*", ", ", out)
+    out = re.sub(r"\s+-\s+", ", ", out)
+    out = out.replace("/", " ")
+    out = re.sub(r"[^а-яА-ЯёЁ\s.,!?;:\-()]", " ", out)
     out = re.sub(r"\s+", " ", out).strip()
     return out

@@ -354,7 +354,10 @@ class VoiceAssistantOrchestrator:
         self.hardware.set_led_state(DeviceState.SPEAKING.value)
         try:
             audio = await asyncio.to_thread(self.tts.synthesize, text)
-            await self.playback.play(audio.samples, audio.sample_rate)
+            if len(audio.samples) > 0:
+                await self.playback.play(audio.samples, audio.sample_rate)
+        except Exception:
+            logger.exception("TTS synthesis/playback failed for text=%r", text[:120])
         finally:
             if self.state_machine.state == DeviceState.SPEAKING:
                 await self._return_to_idle(reason="playback_finished")
@@ -409,7 +412,12 @@ class VoiceAssistantOrchestrator:
                     frame = await asyncio.wait_for(self._audio_queue.get(), timeout=0.2)
                 except TimeoutError:
                     continue
-                await self.process_audio_frame(frame)
+                try:
+                    await self.process_audio_frame(frame)
+                except Exception:
+                    logger.exception("Unhandled error in voice loop frame processing")
+                    if self.state_machine.state != DeviceState.IDLE:
+                        await self._return_to_idle(reason="voice_loop_error_recovery")
         finally:
             if start_audio:
                 self.capture.stop()

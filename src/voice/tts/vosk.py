@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+import logging
+import re
 import warnings
 from typing import Any
 
@@ -8,6 +10,20 @@ import numpy as np
 
 from voice.tts.base import BaseTts, SynthesizedAudio
 from voice.tts.normalizer import normalize_russian_for_tts
+
+logger = logging.getLogger(__name__)
+
+# Characters accepted by vosk-model-tts-ru-0.7-multi phoneme_id_map + Russian Cyrillic
+_VOSK_ALLOWED_RE = re.compile(r"[^а-яА-ЯёЁ\s.,!?;:\-()]")
+_VOSK_STRICT_RE = re.compile(r"[^а-яА-ЯёЁ\s.,!?]")
+
+
+def sanitize_for_vosk_tts(text: str) -> str:
+    """Ensure text only contains Cyrillic letters and safe Vosk punctuation."""
+    cleaned = _VOSK_ALLOWED_RE.sub(" ", text)
+    # Remove standalone hyphens/colons not attached to words
+    cleaned = re.sub(r"(?<!\w)-+|-(?!\w)", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 # Friendly Russian labels for vosk-model-tts-ru-0.7-multi speakers (0..4)
 VOSK_RU_SPEAKERS: dict[int, str] = {
@@ -54,18 +70,33 @@ class VoskTts(BaseTts):
         self.speaker_id = max(0, min(4, int(speaker_id)))
 
     def synthesize(self, text: str) -> SynthesizedAudio:
-        cleaned = normalize_russian_for_tts(text)
+        cleaned = sanitize_for_vosk_tts(normalize_russian_for_tts(text))
         if not cleaned:
             return SynthesizedAudio(
                 samples=np.zeros(0, dtype=np.float32), sample_rate=self._sample_rate
             )
 
         self.load()
-        raw = self._synth.synth_audio(
-            cleaned,
-            speaker_id=self.speaker_id,
-            speech_rate=self.speech_rate,
-        )
+        try:
+            raw = self._synth.synth_audio(
+                cleaned,
+                speaker_id=self.speaker_id,
+                speech_rate=self.speech_rate,
+            )
+        except KeyError as exc:
+            logger.warning(
+                "VoskTts KeyError (%s) on text=%r; retrying with strict Cyrillic", exc, cleaned
+            )
+            strict = re.sub(r"\s+", " ", _VOSK_STRICT_RE.sub(" ", cleaned)).strip()
+            if not strict:
+                return SynthesizedAudio(
+                    samples=np.zeros(0, dtype=np.float32), sample_rate=self._sample_rate
+                )
+            raw = self._synth.synth_audio(
+                strict,
+                speaker_id=self.speaker_id,
+                speech_rate=self.speech_rate,
+            )
         arr = np.asarray(raw)
         if arr.dtype == np.int16:
             samples = arr.astype(np.float32) / 32768.0

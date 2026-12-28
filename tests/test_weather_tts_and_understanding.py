@@ -21,7 +21,9 @@ from voice.tts.normalizer import normalize_russian_for_tts
 
 def test_russian_tts_normalizer_times_temps_and_abbreviations() -> None:
     out = normalize_russian_for_tts(
-        "Завтра в 15:00 встреча по P&L и Kubernetes. Температура -4°C, от 10–15°C, влажность 70%."
+        "Завтра в 15:00 встреча по P&L и Kubernetes. "
+        "Температура -4°C, от 10–15°C, влажность 70%, ветер 3 м/с, скорость 60 км/ч. "
+        'Файл test_ru_159 (REST/gRPC) — "цитата"… + $50'
     )
     assert "пятнадцать часов" in out
     assert "пи эн эль" in out
@@ -30,7 +32,14 @@ def test_russian_tts_normalizer_times_temps_and_abbreviations() -> None:
     assert "от десять до пятнадцать градусов" in out
     assert "от от" not in out
     assert "семьдесят процентов" in out
+    assert "три метра в секунду" in out
+    assert "шестьдесят километров в час" in out
+    assert "/" not in out
     assert "°" not in out
+    assert '"' not in out
+    assert "…" not in out
+    assert "$" not in out
+    assert "+" not in out
 
 
 @pytest.mark.asyncio
