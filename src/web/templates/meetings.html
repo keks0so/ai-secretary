@@ -3,6 +3,39 @@
 {% block content %}
 {% include "partials/status_bar.html" %}
 
+<div class="grid">
+  <article>
+    <header><strong>Загрузить аудиозапись встречи через браузер</strong></header>
+    <form action="/api/meetings/upload" method="post" enctype="multipart/form-data">
+      <input type="text" name="title" placeholder="Название встречи (опционально)">
+      <input type="file" name="file" accept=".wav,.mp3,.m4a,.ogg,.opus,.flac,.webm,audio/*" required>
+      <button type="submit">Загрузить и расшифровать</button>
+    </form>
+  </article>
+
+  <article>
+    <header><strong>Локальная папка для записей</strong></header>
+    <p class="muted" style="font-size: 0.85rem;">
+      Можно просто скопировать <code>.wav / .mp3 / .m4a / .ogg / .opus</code> в папку:<br>
+      <code>{{ inbox_dir }}</code>
+    </p>
+    {% if inbox_files %}
+      {% for f in inbox_files %}
+        <form action="/api/meetings/import-inbox" method="post"
+              style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem;">
+          <span><code>{{ f.name }}</code> <small class="muted">({{ f.size_kb }} КБ)</small></span>
+          <input type="hidden" name="filename" value="{{ f.name }}">
+          <button type="submit" class="outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;">
+            Расшифровать
+          </button>
+        </form>
+      {% endfor %}
+    {% else %}
+      <p class="muted">Файлов в папке пока нет.</p>
+    {% endif %}
+  </article>
+</div>
+
 <h2>Архив встреч</h2>
 {% if meetings %}
   <table>

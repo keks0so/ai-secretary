@@ -3,18 +3,36 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import (
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from core.events import AssistantResponseEvent, TranscriptReadyEvent
 from voice.meeting_pipeline import build_meeting_markdown, format_timestamp_ms
+from voice.tts.vosk import VOSK_RU_SPEAKERS
 from web.ws import LiveConnectionManager
 
 if TYPE_CHECKING:
@@ -69,11 +87,17 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
 
     def _status_dict() -> dict[str, Any]:
         active = orchestrator.meeting_manager.active_meeting
+        loc = orchestrator.tool_registry.weather_tool.get_saved_location()
+        cur_speaker = getattr(orchestrator.tts, "speaker_id", 1)
         return {
             "state": orchestrator.state_machine.state.value,
             "muted": orchestrator.hardware.is_muted(),
-            "offline": orchestrator.hardware.is_offline_mode(),
+            "offline": orchestrator.privacy_gate.is_offline_active(),
             "volume_percent": int(round(orchestrator.playback.volume * 100)),
+            "location_city": loc["city"] if loc else None,
+            "location_source": loc.get("source") if loc else None,
+            "tts_engine": orchestrator.tts.engine_name,
+            "tts_speaker_id": cur_speaker,
             "active_meeting_id": active.id if active else None,
             "active_meeting_title": active.title if active else None,
             "models": orchestrator.model_manager.status_summary(),
@@ -102,6 +126,7 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
                 "timers": timers,
                 "calendar_events": calendar_events,
                 "recent_notes": recent_notes,
+                "vosk_speakers": VOSK_RU_SPEAKERS,
             },
         )
 
@@ -120,6 +145,18 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             },
         )
 
+    inbox_dir = orchestrator.config.app.data_dir / "inbox_meetings"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    audio_exts = {".wav", ".mp3", ".m4a", ".ogg", ".opus", ".flac", ".webm"}
+
+    def _list_inbox_files() -> list[dict[str, Any]]:
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        files = []
+        for p in sorted(inbox_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in audio_exts:
+                files.append({"name": p.name, "size_kb": round(p.stat().st_size / 1024, 1)})
+        return files
+
     @app.get("/meetings", response_class=HTMLResponse)
     async def page_meetings(request: Request) -> Response:
         meetings = orchestrator.repo.list_meetings(limit=100)
@@ -130,6 +167,8 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
                 "active_nav": "meetings",
                 "status": _status_dict(),
                 "meetings": meetings,
+                "inbox_dir": str(inbox_dir.resolve()),
+                "inbox_files": _list_inbox_files(),
             },
         )
 
@@ -241,6 +280,45 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         items = orchestrator.repo.list_meetings(limit=limit, offset=offset)
         return {"items": [asdict(m) for m in items], "limit": limit, "offset": offset}
 
+    @app.post("/api/meetings/upload")
+    async def api_upload_meeting_audio(
+        request: Request,
+        file: UploadFile = File(...),
+        title: str = Form(default=""),
+    ) -> Any:
+        raw_name = Path(file.filename or "recording.wav").name
+        suffix = Path(raw_name).suffix.lower() or ".wav"
+        if suffix not in audio_exts:
+            raise HTTPException(status_code=422, detail=f"Unsupported audio format: {suffix}")
+        dest = inbox_dir / raw_name
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=422, detail="Uploaded file is empty")
+        dest.write_bytes(content)
+
+        meeting = await orchestrator.meeting_manager.import_audio_file(
+            dest, title=title.strip() or None
+        )
+        if "text/html" in request.headers.get("accept", "").lower():
+            return RedirectResponse(url=f"/meetings/{meeting.id}", status_code=303)
+        return asdict(meeting)
+
+    @app.post("/api/meetings/import-inbox")
+    async def api_import_inbox_meeting(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        filename = Path(str(payload.get("filename") or "")).name
+        title = str(payload.get("title") or "").strip() or None
+        if not filename:
+            raise HTTPException(status_code=422, detail="filename is required")
+        target = (inbox_dir / filename).resolve()
+        if target.parent != inbox_dir.resolve() or not target.exists():
+            raise HTTPException(status_code=404, detail="File not found in inbox_meetings")
+
+        meeting = await orchestrator.meeting_manager.import_audio_file(target, title=title)
+        if "text/html" in request.headers.get("accept", "").lower():
+            return RedirectResponse(url=f"/meetings/{meeting.id}", status_code=303)
+        return asdict(meeting)
+
     @app.get("/api/meetings/{meeting_id}")
     async def api_get_meeting(meeting_id: str) -> dict[str, Any]:
         meeting = orchestrator.repo.get_meeting(meeting_id)
@@ -266,6 +344,7 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         updated = orchestrator.repo.rename_speaker(meeting_id, speaker_key, display_name)
         if updated is None:
             raise HTTPException(status_code=404, detail="Speaker not found")
+        orchestrator.meeting_processor.reindex_meeting_rag(meeting_id)
 
         if _is_htmx(request):
             segments = orchestrator.repo.list_segments(meeting_id)
@@ -353,6 +432,17 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
         )
+
+    @app.post("/api/meetings/{meeting_id}/reprocess")
+    async def api_reprocess_meeting(request: Request, meeting_id: str) -> Any:
+        meeting = orchestrator.repo.get_meeting(meeting_id)
+        if meeting is None:
+            raise HTTPException(status_code=404, detail="Meeting not found")
+        orchestrator.repo.update_meeting(meeting_id, status="summarizing", error_message="")
+        await orchestrator.post_process_queue.put(meeting_id)
+        if "text/html" in request.headers.get("accept", "").lower():
+            return RedirectResponse(url=f"/meetings/{meeting_id}", status_code=303)
+        return {"ok": True, "meeting_id": meeting_id, "status": "summarizing"}
 
     # --- Notes ---
 
@@ -459,6 +549,7 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Action item not found")
+        orchestrator.tool_registry.action_items_tool.index_action_item(updated)
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request=request,
@@ -605,9 +696,13 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         else:
             attendees = [str(a).strip() for a in raw_att if str(a).strip()]
 
-        start_dt = datetime.fromisoformat(start_iso)
+        local_tz = ZoneInfo(orchestrator.config.app.timezone)
+        start_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
         if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=UTC)
+            start_dt = start_dt.replace(tzinfo=local_tz)
+        else:
+            start_dt = start_dt.astimezone(local_tz)
+        start_iso = start_dt.isoformat(timespec="seconds")
         end_iso = (start_dt + timedelta(minutes=duration)).isoformat(timespec="seconds")
 
         ev = orchestrator.repo.create_calendar_event(
@@ -618,6 +713,13 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             description=description,
             attendees=attendees,
             source="local",
+        )
+        orchestrator.tool_registry.calendar_tool.index_event_in_rag(
+            uid=ev.id,
+            summary=ev.summary,
+            start_iso=ev.start_iso,
+            duration_minutes=ev.duration_minutes,
+            attendees=attendees,
         )
         if _is_htmx(request):
             return templates.TemplateResponse(
@@ -632,6 +734,7 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         deleted = orchestrator.repo.delete_calendar_event(event_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Calendar event not found")
+        orchestrator.tool_registry.calendar_tool.unindex_event_from_rag(event_id)
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request=request,
@@ -639,6 +742,49 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
                 context={"calendar_events": orchestrator.repo.list_calendar_events(limit=100)},
             )
         return {"deleted": True, "id": event_id}
+
+    # --- Device Location & TTS Voice Settings ---
+
+    @app.post("/api/settings/location")
+    async def api_set_location(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        city = str(payload.get("city") or "").strip()
+        if not city:
+            raise HTTPException(status_code=422, detail="city is required")
+        res = await orchestrator.tool_registry.weather_tool.set_location_by_city(city)
+        if _is_htmx(request):
+            if res.get("ok"):
+                loc = res["location"]
+                return HTMLResponse(
+                    f'<span class="badge ok">Город: {loc["city"]}</span> '
+                    f'<small class="muted">({loc["lat"]:.2f}, {loc["lon"]:.2f})</small>'
+                )
+            return HTMLResponse(f'<span class="badge danger">{res.get("error", "Ошибка")}</span>')
+        return res
+
+    @app.post("/api/settings/voice")
+    async def api_set_voice(request: Request) -> Any:
+        import asyncio
+
+        payload = await _extract_payload(request)
+        raw_spk = payload.get("speaker_id")
+        speak_test = str(payload.get("test") or "").lower() in {"1", "true", "yes", "on"}
+        if raw_spk is not None and hasattr(orchestrator.tts, "set_speaker"):
+            orchestrator.tts.set_speaker(int(raw_spk))
+        cur_spk = getattr(orchestrator.tts, "speaker_id", 1)
+        if speak_test:
+            sample_text = (
+                "Привет! Проверка нового голоса. "
+                "Завтра в 15:00 запланирована встреча с Иваном."
+            )
+            audio = await asyncio.to_thread(orchestrator.tts.synthesize, sample_text)
+            await orchestrator.playback.play(audio.samples, audio.sample_rate)
+        label = VOSK_RU_SPEAKERS.get(int(cur_spk), f"Спикер {cur_spk}")
+        if _is_htmx(request):
+            return HTMLResponse(
+                f'<span class="badge ok">{orchestrator.tts.engine_name}: {label}</span>'
+            )
+        return {"ok": True, "engine": orchestrator.tts.engine_name, "speaker_id": cur_spk}
 
     # --- Interactive Command Tester (Web -> FastRouter / Semantic Filter / LLM) ---
 
@@ -652,7 +798,8 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         await orchestrator.event_bus.publish(
             TranscriptReadyEvent(text=text, elapsed_sec=0.0, engine="web_input")
         )
-        reply = await orchestrator.agent.handle_utterance(text)
+        async with orchestrator.interactive_turn():
+            reply = await orchestrator.agent.handle_utterance(text)
         await orchestrator.event_bus.publish(
             AssistantResponseEvent(
                 text=reply.text,

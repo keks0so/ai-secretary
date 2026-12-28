@@ -5,9 +5,10 @@ import logging
 import uuid
 import wave
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -256,8 +257,9 @@ class MeetingSessionManager:
         mode = audio_mode or ("dual_channel" if self.config.audio.loopback_device else "single")
         dual = mode == "dual_channel"
         meeting_id = str(uuid.uuid4())
-        started_at = datetime.now(UTC).isoformat(timespec="seconds")
-        default_title = title or f"Встреча {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        local_tz = ZoneInfo(self.config.app.timezone)
+        started_at = datetime.now(local_tz).isoformat(timespec="seconds")
+        default_title = title or f"Встреча {datetime.now(local_tz).strftime('%Y-%m-%d %H:%M')}"
         audio_path = self.config.app.data_dir / "audio" / f"{meeting_id}.wav"
 
         await self.state_machine.transition(DeviceState.MEETING_RECORDING, reason="start_meeting")
@@ -359,7 +361,7 @@ class MeetingSessionManager:
             self._writer.close()
             self._writer = None
 
-        ended_at = datetime.now(UTC).isoformat(timespec="seconds")
+        ended_at = datetime.now(ZoneInfo(self.config.app.timezone)).isoformat(timespec="seconds")
         speakers = [s.display_name for s in self.repo.list_speakers(meeting.id)]
         updated = self.repo.update_meeting(
             meeting.id,
@@ -382,6 +384,134 @@ class MeetingSessionManager:
         )
         await self.state_machine.transition(DeviceState.IDLE, reason="post_processing_queued")
         return updated
+
+    async def import_audio_file(
+        self,
+        source_path: Path,
+        *,
+        title: str | None = None,
+    ) -> MeetingRecord:
+        """Import an external audio recording (.wav/.mp3/.m4a/.ogg/.opus) and schedule processing.
+
+        Converts audio to 16 kHz mono WAV into data/audio/<meeting_id>.wav, then runs
+        Parakeet STT + Diarizer + Aligner + MeetingPostProcessor asynchronously in background.
+        """
+        import shutil
+        import subprocess
+
+        if not source_path.exists():
+            raise FileNotFoundError(f"Audio file not found: {source_path}")
+
+        meeting_id = str(uuid.uuid4())
+        started_at = datetime.now(ZoneInfo(self.config.app.timezone)).isoformat(timespec="seconds")
+        meeting_title = (title or "").strip() or f"Запись: {source_path.stem}"
+        dest_wav = self.config.app.data_dir / "audio" / f"{meeting_id}.wav"
+        dest_wav.parent.mkdir(parents=True, exist_ok=True)
+
+        if source_path.suffix.lower() == ".wav":
+            # Ensure 16 kHz mono PCM16 via ffmpeg when available, else copy directly
+            if shutil.which("ffmpeg"):
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(source_path),
+                        "-ac",
+                        "1",
+                        "-ar",
+                        str(self.config.audio.sample_rate),
+                        "-c:a",
+                        "pcm_s16le",
+                        str(dest_wav),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                shutil.copy2(source_path, dest_wav)
+        else:
+            if not shutil.which("ffmpeg"):
+                raise RuntimeError("Для импорта не-WAV аудиофайлов требуется ffmpeg в PATH.")
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(source_path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(self.config.audio.sample_rate),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(dest_wav),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+        meeting = self.repo.create_meeting(
+            title=meeting_title,
+            started_at=started_at,
+            audio_path=str(dest_wav),
+            audio_mode="single",
+            status="transcribing",
+            meeting_id=meeting_id,
+        )
+        asyncio.create_task(
+            self._transcribe_imported_file(meeting.id, dest_wav),
+            name=f"import-meeting-{meeting.id[:8]}",
+        )
+        return meeting
+
+    async def _transcribe_imported_file(self, meeting_id: str, wav_path: Path) -> None:
+        from voice.stt.base import load_audio_mono_16k
+
+        try:
+            audio, sr = await asyncio.to_thread(
+                load_audio_mono_16k, wav_path, self.config.audio.sample_rate
+            )
+            duration_sec = int(round(len(audio) / float(sr))) if sr > 0 else 0
+            chunk_samples = int(self.config.audio.meeting_chunk_target_sec * sr)
+            if chunk_samples <= 0:
+                chunk_samples = 25 * sr
+
+            diarizer = self._get_or_init_diarizer(dual_channel=False)
+            diarizer.reset()
+
+            for offset in range(0, len(audio), chunk_samples):
+                piece = audio[offset : offset + chunk_samples]
+                if len(piece) == 0:
+                    continue
+                chunk = ReadyAudioChunk(
+                    channel="room",
+                    audio=piece,
+                    time_offset_sec=offset / float(sr),
+                )
+                await self._process_chunk(meeting_id, chunk)
+
+            speakers = [s.display_name for s in self.repo.list_speakers(meeting_id)]
+            self.repo.update_meeting(
+                meeting_id,
+                ended_at=datetime.now(ZoneInfo(self.config.app.timezone)).isoformat(
+                    timespec="seconds"
+                ),
+                duration_sec=duration_sec,
+                participants=speakers,
+                status="summarizing",
+            )
+            if (
+                self.config.models.diarization.release_after_meeting
+                and self._injected_diarizer is None
+            ):
+                self.model_manager.release_meeting_models()
+            await self.post_process_queue.put(meeting_id)
+        except Exception as exc:
+            logger.exception("Imported meeting transcription failed for %s", meeting_id)
+            self.repo.update_meeting(meeting_id, status="failed", error_message=str(exc))
 
     async def _process_chunk(
         self,

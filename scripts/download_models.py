@@ -84,6 +84,8 @@ def download_asset(asset: ModelAsset, models_dir: Path, *, dry_run: bool = False
         onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8")
         return [target_dir]
 
+    import shutil
+
     from huggingface_hub import hf_hub_download
 
     downloaded: list[Path] = []
@@ -91,7 +93,7 @@ def download_asset(asset: ModelAsset, models_dir: Path, *, dry_run: bool = False
         print(f"[download] {asset.repo_id}/{filename} -> {target_dir}")
         cached_path = Path(hf_hub_download(repo_id=asset.repo_id, filename=filename))
         dest = target_dir / Path(filename).name
-        dest.write_bytes(cached_path.read_bytes())
+        shutil.copy2(cached_path, dest)
         downloaded.append(dest)
     return downloaded
 

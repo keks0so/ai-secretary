@@ -1,6 +1,9 @@
 app:
   name: "PrivateDeskAI"
   timezone: "Europe/Moscow"
+  location_city: null              # Например: "Санкт-Петербург" (иначе автоопределение по IP)
+  location_lat: null
+  location_lon: null
   data_dir: "./data"
   obsidian_export_dir: null        # Например: "/Users/me/Obsidian/Inbox"
   memory_profile: "8gb_target"     # Целевой профиль 8 ГБ RAM
@@ -43,10 +46,10 @@ models:
     interactive_thinking: false
     summary_thinking: false
     max_tool_iterations: 4
-    summary_chunk_tokens: 2000
+    summary_chunk_tokens: 3000
     routing_mode: "structured_output"  # "structured_output" | "native_tools"
-    semantic_tool_top_k: 3
-    semantic_tool_threshold: 0.22
+    semantic_tool_top_k: 4
+    semantic_tool_threshold: 0.85      # Калибруется под E5 ONNX (авто-подстройка для fallback)
     use_template_replies: true
 
   embeddings:
@@ -57,8 +60,11 @@ models:
     model_path: "./models/multilingual-e5-small-int8-onnx"
 
   tts:
-    engine: "piper"                # "piper" | "silero"
+    engine: "vosk"                 # "vosk" (живой русский ONNX) | "piper" | "silero"
     voice_path: "./models/piper/ru_RU-dmitri-medium.onnx"
+    vosk_model: "vosk-model-tts-ru-0.7-multi"
+    vosk_speaker_id: 1             # 0: Ирина, 1: Наташа, 2: F03, 3: M01, 4: M02
+    speech_rate: 1.0
 
 integrations:
   caldav:

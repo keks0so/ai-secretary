@@ -20,7 +20,8 @@ RRF_K = 60.0
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
 
 _SOURCE_FILTER_MAP: dict[str, tuple[str, ...]] = {
-    "meetings": ("meeting_summary", "meeting_segment"),
+    "meetings": ("meeting_summary", "meeting_segment", "calendar_event"),
+    "calendar": ("calendar_event",),
     "notes": ("note",),
     "action_items": ("action_item",),
 }

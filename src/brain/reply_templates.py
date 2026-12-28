@@ -78,12 +78,28 @@ def render_template_reply(
             return (f"Создал встречу «{summary}» на {when}.", False)
         return (f"Создал встречу «{summary}» в календаре.", False)
 
+    if tool_name == "delete_calendar_event":
+        summary = str(result.get("summary") or args.get("summary") or "Встреча").strip()
+        return (f"Удалил встречу «{summary}» из календаря.", False)
+
     if tool_name == "control_media":
         action = str(args.get("action") or result.get("action") or "")
         if action == "play":
             query = str(args.get("query") or result.get("query") or "").strip()
             return (f"Включаю {query}." if query else "Запускаю воспроизведение.", False)
-        if action in {"pause", "resume", "stop", "next", "previous", "set_volume"}:
+        if action == "status":
+            spoken = str(result.get("spoken_summary") or "").strip()
+            return (spoken, False) if spoken else None
+        if action in {
+            "pause",
+            "resume",
+            "stop",
+            "next",
+            "previous",
+            "set_volume",
+            "volume_up",
+            "volume_down",
+        }:
             return ("", True)
 
     if tool_name == "manage_action_items":
@@ -112,7 +128,7 @@ def render_template_reply(
                 return (f"Сейчас идёт запись: «{title}».", False)
             return ("Сейчас запись встречи не ведётся.", False)
 
-    if tool_name == "get_weather":
+    if tool_name in {"get_weather", "set_device_location"}:
         summary = str(result.get("spoken_summary") or "").strip()
         if summary:
             return (summary, False)

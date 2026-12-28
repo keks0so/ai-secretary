@@ -184,6 +184,47 @@ class MediaControlTool:
             )
             return {**res, "action": "set_volume", "volume_percent": vol}
 
+        if action in {"volume_up", "volume_down"}:
+            delta = 15 if action == "volume_up" else -15
+            state = await self._send_command(
+                "players/get", {"player_id": player_id}, action_label="read_volume"
+            )
+            cur = self._last_known_volume
+            if state.get("ok") and isinstance(state.get("result"), dict):
+                lvl = state["result"].get("volume_level")
+                if isinstance(lvl, (int, float)):
+                    cur = max(0, min(100, int(round(lvl))))
+            new_vol = max(0, min(100, cur + delta))
+            self._last_known_volume = new_vol
+            res = await self._send_command(
+                "players/cmd/volume_set",
+                {"player_id": player_id, "volume_level": new_vol},
+                action_label=action,
+            )
+            return {**res, "action": action, "volume_percent": new_vol}
+
+        if action == "status":
+            state = await self._send_command(
+                "players/get", {"player_id": player_id}, action_label="media_status"
+            )
+            if not state.get("ok"):
+                return state
+            info = state.get("result") if isinstance(state.get("result"), dict) else {}
+            cur_media = info.get("current_media") or info.get("media") or info.get("state")
+            title = ""
+            if isinstance(cur_media, dict):
+                title = str(cur_media.get("title") or cur_media.get("uri") or "").strip()
+            elif isinstance(cur_media, str) and cur_media not in {"idle", "paused", "playing", ""}:
+                title = cur_media
+            vol = info.get("volume_level", self._last_known_volume)
+            if title:
+                spoken = f"Сейчас играет {title}, громкость {int(round(float(vol)))}%."
+            elif info.get("state") == "playing":
+                spoken = f"Музыка сейчас воспроизводится, громкость {int(round(float(vol)))}%."
+            else:
+                spoken = "Сейчас музыка не воспроизводится."
+            return {"ok": True, "action": "status", "player": info, "spoken_summary": spoken}
+
         return {"ok": False, "error": f"Неизвестное действие control_media: {action}"}
 
     @staticmethod

@@ -94,15 +94,28 @@ class AudioPlayback:
             if self.config.output_device in (None, "", "default")
             else self.config.output_device
         )
-        sd.play(samples, samplerate=sample_rate, device=device, blocking=False)
-        duration = len(samples) / float(sample_rate)
-        # Poll stop event in short intervals for snappy barge-in cancellation
-        import time
+        # Smooth 10 ms fade-in/out + 30 ms silence padding eliminates clicks/choppiness
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1).copy()
+        fade_len = min(int(sample_rate * 0.01), len(arr) // 4)
+        if fade_len > 1:
+            ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+            arr[:fade_len] *= ramp
+            arr[-fade_len:] *= ramp[::-1]
+        pad = np.zeros(int(sample_rate * 0.03), dtype=np.float32)
+        padded = np.concatenate([pad, arr, pad])
 
-        end_time = time.monotonic() + duration
-        while time.monotonic() < end_time:
-            if self._stop_event.is_set():
-                sd.stop()
-                return
-            time.sleep(0.02)
-        sd.wait()
+        blocksize = 2048
+        with sd.OutputStream(
+            samplerate=sample_rate,
+            channels=1,
+            dtype="float32",
+            device=device,
+            blocksize=blocksize,
+            latency="high",
+        ) as stream:
+            for offset in range(0, len(padded), blocksize):
+                if self._stop_event.is_set():
+                    stream.abort()
+                    return
+                chunk = padded[offset : offset + blocksize]
+                stream.write(chunk.reshape(-1, 1))

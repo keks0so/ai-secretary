@@ -20,7 +20,7 @@ def test_load_example_config() -> None:
     assert cfg.models.stt.language == "ru"
     assert cfg.models.llm.model_name == "Qwen3-4B-Q4_K_M"
     assert cfg.models.llm.ctx_size == 8192
-    assert cfg.models.llm.summary_chunk_tokens == 2000
+    assert cfg.models.llm.summary_chunk_tokens == 3000
     assert cfg.models.embeddings.engine == "e5-small"
     assert cfg.models.embeddings.dim == 384
     assert cfg.models.embeddings.query_prefix == "query: "

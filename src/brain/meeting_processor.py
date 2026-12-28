@@ -28,47 +28,16 @@ from voice.meeting_pipeline import (
 
 logger = logging.getLogger(__name__)
 
+SUMMARY_LLM_TIMEOUT_SEC = 180.0
+_REDUCE_BATCH_MAX_TOKENS = 2800
+_REDUCE_BATCH_SIZE = 4
 
-class ProtocolTopic(BaseModel):
-    topic: str
-    summary: str
-
-
-class ProtocolActionItem(BaseModel):
-    title: str
-    assignee: str | None = None
-    due_date: str | None = None
-    priority: Literal["low", "medium", "high"] = "medium"
-    source_quote: str = ""
-
-
-class MeetingProtocol(BaseModel):
-    title: str
-    executive_summary: str
-    topics: list[ProtocolTopic] = Field(default_factory=list)
-    decisions: list[str] = Field(default_factory=list)
-    action_items: list[ProtocolActionItem] = Field(default_factory=list)
-    open_questions: list[str] = Field(default_factory=list)
-
-
-MAP_BLOCK_SCHEMA: dict[str, Any] = {
-    "name": "meeting_map_block",
+INTERMEDIATE_REDUCE_SCHEMA: dict[str, Any] = {
+    "name": "meeting_reduce_batch",
     "strict": True,
     "schema": {
         "type": "object",
         "properties": {
-            "corrections": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "segment_id": {"type": "integer"},
-                        "clean_text": {"type": "string"},
-                    },
-                    "required": ["segment_id", "clean_text"],
-                    "additionalProperties": False,
-                },
-            },
             "topics": {
                 "type": "array",
                 "items": {
@@ -99,17 +68,81 @@ MAP_BLOCK_SCHEMA: dict[str, Any] = {
             },
             "open_questions": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["corrections", "topics", "decisions", "action_items", "open_questions"],
+        "required": ["topics", "decisions", "action_items", "open_questions"],
+        "additionalProperties": False,
+    },
+}
+
+
+class ProtocolTopic(BaseModel):
+    topic: str
+    summary: str
+
+
+class ProtocolActionItem(BaseModel):
+    title: str
+    assignee: str | None = None
+    due_date: str | None = None
+    priority: Literal["low", "medium", "high"] = "medium"
+    source_quote: str = ""
+
+
+class MeetingProtocol(BaseModel):
+    title: str
+    executive_summary: str
+    topics: list[ProtocolTopic] = Field(default_factory=list)
+    decisions: list[str] = Field(default_factory=list)
+    action_items: list[ProtocolActionItem] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+
+
+MAP_BLOCK_SCHEMA: dict[str, Any] = {
+    "name": "meeting_map_block",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "topics": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "summary": {"type": "string"},
+                    },
+                    "required": ["topic", "summary"],
+                    "additionalProperties": False,
+                },
+            },
+            "decisions": {"type": "array", "items": {"type": "string"}},
+            "action_items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "assignee": {"type": ["string", "null"]},
+                        "due_date": {"type": ["string", "null"]},
+                        "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                        "source_quote": {"type": "string"},
+                    },
+                    "required": ["title", "assignee", "due_date", "priority", "source_quote"],
+                    "additionalProperties": False,
+                },
+            },
+            "open_questions": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["topics", "decisions", "action_items", "open_questions"],
         "additionalProperties": False,
     },
 }
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative token count estimator for Russian/English mixed text (~3 chars/token)."""
+    """Conservative token count estimator for Russian/English mixed text (~2.2 chars/token)."""
     if not text:
         return 0
-    return max(1, int(len(text) / 3.0) + 1)
+    return max(1, int(len(text) / 2.2) + 1)
 
 
 def apply_glossary_replacements(text: str, glossary: list[GlossaryTermRecord]) -> str:
@@ -202,12 +235,19 @@ class MeetingPostProcessor:
         llm_client: LlamaServerClient,
         rag_store: HybridRagStore | None = None,
         event_bus: EventBus | None = None,
+        interactive_idle: asyncio.Event | None = None,
     ) -> None:
         self.config = config
         self.repo = repository
         self.llm_client = llm_client
         self.rag_store = rag_store
         self.event_bus = event_bus
+        self._interactive_idle = interactive_idle
+
+    async def _wait_for_interactive_idle(self) -> None:
+        """Yield LLM slot priority to interactive voice/web turns between Map/Reduce steps."""
+        if self._interactive_idle is not None and not self._interactive_idle.is_set():
+            await self._interactive_idle.wait()
 
     async def process_meeting(self, meeting_id: str) -> MeetingRecord:
         meeting = self.repo.get_meeting(meeting_id)
@@ -232,6 +272,11 @@ class MeetingPostProcessor:
             )
             return await self._finalize_meeting(meeting, empty_protocol, segments)
 
+        # Index transcript segments into RAG immediately so the meeting is searchable even while
+        # Map-Reduce summarization runs (or if llama-server is temporarily unavailable).
+        if self.rag_store is not None:
+            self._index_meeting_segments_to_rag(meeting, segments)
+
         # 2. Split transcript into ~2000-token blocks with 2-segment overlap
         blocks = split_segments_into_blocks(
             segments,
@@ -243,8 +288,9 @@ class MeetingPostProcessor:
         try:
             # 3. Map step per block
             map_outputs: list[dict[str, Any]] = []
-            valid_seg_ids = {s.id for s in segments}
+            seg_by_id = {s.id: s for s in segments}
             for block_idx, block in enumerate(blocks, start=1):
+                await self._wait_for_interactive_idle()
                 mapped = await self._run_map_block(
                     block,
                     glossary_text=glossary_text,
@@ -254,7 +300,12 @@ class MeetingPostProcessor:
                 for corr in mapped.get("corrections") or []:
                     seg_id = int(corr["segment_id"])
                     clean_text = str(corr["clean_text"]).strip()
-                    if seg_id in valid_seg_ids and clean_text:
+                    orig = seg_by_id.get(seg_id)
+                    if (
+                        orig is not None
+                        and clean_text
+                        and len(clean_text) >= int(len(orig.raw_text) * 0.7)
+                    ):
                         self.repo.update_segment_clean_text(seg_id, clean_text)
                 map_outputs.append(mapped)
 
@@ -286,11 +337,11 @@ class MeetingPostProcessor:
         total_blocks: int,
     ) -> dict[str, Any]:
         system_msg = (
-            "Ты — корпоративный секретарь. Проанализируй фрагмент расшифровки встречи. "
-            "1) Исправь ошибки распознавания речи (STT) с опорой на глоссарий "
-            "(верни только изменённые реплики в corrections). "
-            "2) Извлеки обсуждённые темы, принятые решения, задачи (action items) "
-            "и открытые вопросы. Отвечай строго в формате JSON Schema."
+            "Ты — корпоративный секретарь. Проанализируй фрагмент расшифровки встречи "
+            "с опорой на глоссарий. Кратко и по делу извлеки: "
+            "2–4 основные темы (по 1–2 предложения на тему), принятые решения, "
+            "конкретные задачи (action items, только если действительно ставились задачи) "
+            "и открытые вопросы. Отвечай лаконично, строго по JSON Schema."
         )
         user_msg = (
             f"Фрагмент {block_index} из {total_blocks}.\n\n"
@@ -304,8 +355,38 @@ class MeetingPostProcessor:
             ],
             enable_thinking=self.config.models.llm.summary_thinking,
             temperature=0.1,
-            max_tokens=1536,
+            max_tokens=1024,
             response_format={"type": "json_schema", "json_schema": MAP_BLOCK_SCHEMA},
+            timeout_sec=SUMMARY_LLM_TIMEOUT_SEC,
+        )
+        return json.loads(resp.content)
+
+    async def _run_intermediate_reduce(
+        self,
+        batch: list[dict[str, Any]],
+        *,
+        glossary_text: str,
+    ) -> dict[str, Any]:
+        system_msg = (
+            "Ты — корпоративный секретарь. Сожми и объедини несколько промежуточных выжимок "
+            "части встречи без дубликатов: оставь 3–5 главных тем (кратко), ключевые решения, "
+            "конкретные задачи и открытые вопросы. Отвечай строго по JSON Schema."
+        )
+        user_msg = (
+            f"Глоссарий:\n{glossary_text}\n\n"
+            f"Выжимки фрагментов:\n"
+            f"{json.dumps(batch, ensure_ascii=False)}"
+        )
+        resp = await self.llm_client.chat_completion(
+            [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            enable_thinking=self.config.models.llm.summary_thinking,
+            temperature=0.1,
+            max_tokens=1536,
+            response_format={"type": "json_schema", "json_schema": INTERMEDIATE_REDUCE_SCHEMA},
+            timeout_sec=SUMMARY_LLM_TIMEOUT_SEC,
         )
         return json.loads(resp.content)
 
@@ -316,13 +397,6 @@ class MeetingPostProcessor:
         map_outputs: list[dict[str, Any]],
         glossary_text: str,
     ) -> MeetingProtocol:
-        system_msg = (
-            "Ты — корпоративный секретарь. Объедини промежуточные выжимки по блокам встречи "
-            "в единый структурированный протокол без дубликатов: информативный заголовок "
-            "(4–10 слов), краткое резюме (3–5 предложений), темы, решения, задачи "
-            "(action items с ответственным, сроком YYYY-MM-DD или null, приоритетом и цитатой) "
-            "и открытые вопросы. Отвечай строго по JSON Schema."
-        )
         compact_inputs = [
             {
                 "topics": m.get("topics", []),
@@ -332,6 +406,37 @@ class MeetingPostProcessor:
             }
             for m in map_outputs
         ]
+
+        # Hierarchical reduce for long (60–120+ min) meetings so Reduce never overflows ctx_size
+        while (
+            len(compact_inputs) > 1
+            and estimate_tokens(json.dumps(compact_inputs, ensure_ascii=False))
+            > _REDUCE_BATCH_MAX_TOKENS
+        ):
+            next_level: list[dict[str, Any]] = []
+            for idx in range(0, len(compact_inputs), _REDUCE_BATCH_SIZE):
+                batch = compact_inputs[idx : idx + _REDUCE_BATCH_SIZE]
+                if len(batch) == 1:
+                    next_level.append(batch[0])
+                else:
+                    await self._wait_for_interactive_idle()
+                    merged = await self._run_intermediate_reduce(
+                        batch, glossary_text=glossary_text
+                    )
+                    next_level.append(merged)
+            if len(next_level) >= len(compact_inputs):
+                break
+            compact_inputs = next_level
+
+        await self._wait_for_interactive_idle()
+
+        system_msg = (
+            "Ты — корпоративный секретарь. Объедини промежуточные выжимки по блокам встречи "
+            "в единый структурированный протокол без дубликатов: информативный заголовок "
+            "(4–10 слов), краткое резюме (3–5 предложений), темы, решения, задачи "
+            "(action items с ответственным, сроком YYYY-MM-DD или null, приоритетом и цитатой) "
+            "и открытые вопросы. Отвечай строго по JSON Schema."
+        )
         user_msg = (
             f"Дата встречи: {meeting.started_at}\n"
             f"Исходное название: {meeting.title}\n\n"
@@ -346,8 +451,9 @@ class MeetingPostProcessor:
             ],
             enable_thinking=self.config.models.llm.summary_thinking,
             temperature=0.1,
-            max_tokens=1536,
+            max_tokens=2048,
             response_format={"type": "json_schema", "json_schema": MEETING_PROTOCOL_SCHEMA},
+            timeout_sec=SUMMARY_LLM_TIMEOUT_SEC,
         )
         data = json.loads(resp.content)
         return MeetingProtocol.model_validate(data)
@@ -362,9 +468,15 @@ class MeetingPostProcessor:
         summary_md = render_protocol_markdown(protocol_dict)
         speakers = [s.display_name for s in self.repo.list_speakers(meeting.id)]
 
-        # Create action items in SQLite
+        # Create action items in SQLite (skip duplicates when reprocessing an existing meeting)
+        existing_titles = {
+            a.title.strip().lower() for a in self.repo.list_action_items(meeting_id=meeting.id)
+        }
         created_items = []
         for item in protocol.action_items:
+            if item.title.strip().lower() in existing_titles:
+                continue
+            existing_titles.add(item.title.strip().lower())
             created_items.append(
                 self.repo.create_action_item(
                     title=item.title,
@@ -399,9 +511,11 @@ class MeetingPostProcessor:
             )
             updated = self.repo.update_meeting(meeting.id, exported_path=str(out_file)) or updated
 
-        # Optional RAG indexing
+        # Optional RAG indexing (summary, segments, and extracted action items)
         if self.rag_store is not None:
             self._index_meeting_to_rag(updated, segments)
+            for item in created_items:
+                self._index_action_item_to_rag(item)
 
         if self.event_bus is not None:
             await self.event_bus.publish(
@@ -414,6 +528,39 @@ class MeetingPostProcessor:
             )
         return updated
 
+    def reindex_meeting_rag(self, meeting_id: str) -> None:
+        """Re-index a meeting's summary & segments in RAG (e.g. after renaming speakers)."""
+        if self.rag_store is None:
+            return
+        meeting = self.repo.get_meeting(meeting_id)
+        if meeting is None:
+            return
+        segments = self.repo.list_segments(meeting_id)
+        self._index_meeting_to_rag(meeting, segments)
+
+    def _index_action_item_to_rag(self, item: Any) -> None:
+        assert self.rag_store is not None
+        self.rag_store.delete_source_chunks("action_item", item.id)
+        details: list[str] = [item.title]
+        if item.assignee:
+            details.append(f"Ответственный: {item.assignee}")
+        if item.due_date:
+            details.append(f"Срок: {item.due_date}")
+        if item.source_quote:
+            details.append(f"Цитата: {item.source_quote}")
+        self.rag_store.index_chunk(
+            source_type="action_item",
+            source_id=item.id,
+            title=item.title,
+            content=". ".join(details),
+            metadata={
+                "date": (item.due_date or item.created_at)[:10],
+                "assignee": item.assignee,
+                "status": item.status,
+                "priority": item.priority,
+            },
+        )
+
     def _index_meeting_to_rag(
         self,
         meeting: MeetingRecord,
@@ -421,7 +568,6 @@ class MeetingPostProcessor:
     ) -> None:
         assert self.rag_store is not None
         self.rag_store.delete_source_chunks("meeting_summary", meeting.id)
-        self.rag_store.delete_source_chunks("meeting_segment", meeting.id)
 
         meeting_date = meeting.started_at[:10]
         if meeting.summary_md:
@@ -432,6 +578,17 @@ class MeetingPostProcessor:
                 content=meeting.summary_md,
                 metadata={"date": meeting_date, "speakers": meeting.participants or []},
             )
+
+        self._index_meeting_segments_to_rag(meeting, segments)
+
+    def _index_meeting_segments_to_rag(
+        self,
+        meeting: MeetingRecord,
+        segments: list[MeetingSegmentRecord],
+    ) -> None:
+        assert self.rag_store is not None
+        self.rag_store.delete_source_chunks("meeting_segment", meeting.id)
+        meeting_date = meeting.started_at[:10]
 
         # Group segments into ~400-token RAG chunks
         buf: list[str] = []

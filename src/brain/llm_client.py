@@ -70,6 +70,7 @@ class LlamaServerClient:
         temperature: float = 0.2,
         max_tokens: int = 512,
         response_format: dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> LlmResponse:
         thinking = (
             self.config.interactive_thinking if enable_thinking is None else enable_thinking
@@ -87,11 +88,17 @@ class LlamaServerClient:
         if response_format is not None:
             payload["response_format"] = response_format
 
+        post_kwargs: dict[str, Any] = {"json": payload}
+        if timeout_sec is not None:
+            post_kwargs["timeout"] = httpx.Timeout(timeout_sec, connect=5.0)
+
         try:
-            resp = await self._client.post("/chat/completions", json=payload)
+            resp = await self._client.post("/chat/completions", **post_kwargs)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            raise LlamaServerError(f"llama-server request failed: {exc}") from exc
+            detail = str(exc).strip()
+            msg = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            raise LlamaServerError(f"llama-server request failed ({msg})") from exc
 
         data = resp.json()
         choices = data.get("choices") or []

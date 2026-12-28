@@ -4,6 +4,49 @@
 <div hx-ext="ws" ws-connect="/ws/live?mode=htmx">
   {% include "partials/status_bar.html" %}
 
+  <div class="grid">
+    <article>
+      <header><strong>Местоположение устройства (для погоды)</strong></header>
+      <form hx-post="/api/settings/location" hx-target="#location-status" hx-swap="innerHTML"
+            style="display: flex; gap: 0.5rem; margin-bottom: 0.35rem;">
+        <input type="text" name="city" value="{{ status.location_city or '' }}"
+               placeholder="Ваш город (напр. Санкт-Петербург)" required style="margin-bottom: 0;">
+        <button type="submit" class="outline" style="width: auto; margin-bottom: 0; white-space: nowrap;">
+          Сохранить
+        </button>
+      </form>
+      <div id="location-status">
+        {% if status.location_city %}
+          <span class="badge ok">Город: {{ status.location_city }}</span>
+          <small class="muted">({{ status.location_source }})</small>
+        {% else %}
+          <small class="muted">Не задан — определится автоматически по IP или скажите «мой город ...».</small>
+        {% endif %}
+      </div>
+    </article>
+
+    <article>
+      <header><strong>Голос ассистента ({{ status.tts_engine }})</strong></header>
+      <form hx-post="/api/settings/voice" hx-target="#voice-status" hx-swap="innerHTML"
+            style="display: flex; gap: 0.5rem; margin-bottom: 0.35rem;">
+        <select name="speaker_id" style="margin-bottom: 0;">
+          {% for sid, sname in vosk_speakers.items() %}
+            <option value="{{ sid }}" {% if status.tts_speaker_id == sid %}selected{% endif %}>
+              {{ sid }} — {{ sname }}
+            </option>
+          {% endfor %}
+        </select>
+        <input type="hidden" name="test" value="true">
+        <button type="submit" class="outline" style="width: auto; margin-bottom: 0; white-space: nowrap;">
+          Выбрать и прослушать
+        </button>
+      </form>
+      <div id="voice-status">
+        <span class="badge">{{ status.tts_engine }} · спикер {{ status.tts_speaker_id }}</span>
+      </div>
+    </article>
+  </div>
+
   <article>
     <header><strong>Тест голосовой/текстовой команды</strong> (проходит через FastRouter → Semantic Filter → LLM)</header>
     <form hx-post="/api/assistant/command" hx-target="#command-result" hx-swap="innerHTML"

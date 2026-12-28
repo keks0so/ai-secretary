@@ -19,6 +19,7 @@ from config import (
     AppSection,
     AudioSection,
     CalDavIntegrationConfig,
+    EmbeddingsModelConfig,
     IntegrationsSection,
     LlmModelConfig,
     ModelsSection,
@@ -169,7 +170,8 @@ def _make_structured_orch(
                 semantic_tool_top_k=3,
                 semantic_tool_threshold=0.22,
                 use_template_replies=True,
-            )
+            ),
+            embeddings=EmbeddingsModelConfig(model_path=tmp_path / "no_onnx_model"),
         ),
         integrations=IntegrationsSection(
             caldav=CalDavIntegrationConfig(
@@ -372,7 +374,7 @@ async def test_structured_output_offline_web_search_single_pass_and_audit(tmp_pa
                                 {
                                     "action": "tool_call",
                                     "tool_name": "web_search",
-                                    "arguments": {"query": "погода в Москве"},
+                                    "arguments": {"query": "курс доллара сегодня"},
                                 },
                                 ensure_ascii=False,
                             ),
@@ -383,7 +385,7 @@ async def test_structured_output_offline_web_search_single_pass_and_audit(tmp_pa
         )
 
     orch = _make_structured_orch(tmp_path, llm_handler=_mock_llama, offline=True)
-    reply = await orch.agent.handle_utterance("Какая сегодня погода в Москве?")
+    reply = await orch.agent.handle_utterance("Какой сегодня курс доллара?")
     audit = orch.repo.list_privacy_audit(decision="blocked_offline")
     await orch.stop_background_workers()
 

@@ -333,3 +333,159 @@ def test_glossary_and_block_splitter_helpers() -> None:
     assert len(blocks[0]) >= 3
     # Last 2 segments of block 0 must overlap with first 2 segments of block 1
     assert [s.id for s in blocks[0][-2:]] == [s.id for s in blocks[1][:2]]
+
+
+@pytest.mark.asyncio
+async def test_meeting_processor_indexes_segments_even_on_llm_timeout_and_hierarchical_reduce(
+    tmp_path: Path,
+) -> None:
+    """Segments index in RAG before Map-Reduce, and long meetings reduce hierarchically."""
+    db = Database(tmp_path / "long_meeting.db")
+    db.init_schema()
+    rag = HybridRagStore(db, embedder=SimpleEmbedder())
+    cfg = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        models=ModelsSection(llm=LlmModelConfig(summary_chunk_tokens=40, summary_thinking=False)),
+    )
+
+    from storage.repositories import StorageRepository
+
+    repo = StorageRepository(db)
+    m = repo.create_meeting(
+        title="Длинное совещание по заводу",
+        started_at="2026-12-28T15:00:00+03:00",
+        audio_path=str(tmp_path / "long.wav"),
+        status="summarizing",
+    )
+    for i in range(6):
+        repo.add_segment(
+            m.id,
+            speaker_key="Room_1",
+            channel="room",
+            start_ms=i * 10000,
+            end_ms=(i + 1) * 10000,
+            raw_text=f"Обсуждаем маржинальность цементного завода и учёт затрат на этапе {i + 1}.",
+        )
+
+    # 1. Simulate ReadTimeout with empty message -> error_message must name ReadTimeout & RAG works!
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("", request=request)
+
+    llm_fail = LlamaServerClient(cfg.models.llm, transport=httpx.MockTransport(_timeout_handler))
+    proc_fail = MeetingPostProcessor(cfg, repository=repo, llm_client=llm_fail, rag_store=rag)
+    failed = await proc_fail.process_meeting(m.id)
+    await llm_fail.aclose()
+
+    assert failed.status == "failed"
+    assert failed.error_message and "ReadTimeout" in failed.error_message
+    # Raw segments MUST already be searchable in RAG despite LLM failure!
+    hits = rag.search("маржинальность цементного завода", top_k=3)
+    assert len(hits) >= 1
+    assert hits[0].source_id == m.id
+
+    # 2. Now succeed with verbose Map outputs triggering hierarchical intermediate reduce
+    seen_schemas: list[str] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        name = body["response_format"]["json_schema"]["name"]
+        seen_schemas.append(name)
+        if name == "meeting_map_block":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "corrections": [],
+                                        "topics": [
+                                            {
+                                                "topic": "Анализ маржинальности цементного завода",
+                                                "summary": "Подробное обсуждение затрат " * 40,
+                                            }
+                                        ],
+                                        "decisions": ["Внедрить учёт маржинальности по продуктам"],
+                                        "action_items": [],
+                                        "open_questions": [],
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ]
+                },
+            )
+        if name == "meeting_reduce_batch":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "topics": [
+                                            {
+                                                "topic": "Маржинальность и затраты",
+                                                "summary": "Сводка по учёту затрат на заводе.",
+                                            }
+                                        ],
+                                        "decisions": ["Внедрить учёт маржинальности"],
+                                        "action_items": [],
+                                        "open_questions": [],
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "title": "Аудит учёта затрат на цементном заводе",
+                                    "executive_summary": (
+                                        "Обсудили учёт затрат и анализ маржинальности "
+                                        "продукции цементного завода."
+                                    ),
+                                    "topics": [
+                                        {
+                                            "topic": "Маржинальность",
+                                            "summary": "Автоматизация расчёта маржинальности.",
+                                        }
+                                    ],
+                                    "decisions": ["Внедрить учёт маржинальности"],
+                                    "action_items": [],
+                                    "open_questions": [],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ]
+            },
+        )
+
+    llm_ok = LlamaServerClient(cfg.models.llm, transport=httpx.MockTransport(_ok_handler))
+    proc_ok = MeetingPostProcessor(cfg, repository=repo, llm_client=llm_ok, rag_store=rag)
+    ready = await proc_ok.process_meeting(m.id)
+    await llm_ok.aclose()
+
+    assert ready.status == "ready"
+    assert "meeting_reduce_batch" in seen_schemas
+    assert seen_schemas[-1] == "meeting_protocol"
+

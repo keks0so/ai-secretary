@@ -35,9 +35,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "search_memory",
             "description": (
-                "Поиск по локальной памяти пользователя: прошлым встречам, протоколам, "
-                "заметкам и задачам. Используй всегда, когда спрашивают о прошлых договорённостях, "
-                "людях, решениях или сохранённых заметках."
+                "Поиск по локальной памяти пользователя: записанным встречам, протоколам, "
+                "заметкам и задачам. Используй всегда, когда спрашивают о крайней (последней "
+                "записанной) или прошлой встрече, списке или последней заметке, договорённостях, "
+                "людях и решениях."
             ),
             "parameters": {
                 "type": "object",
@@ -71,7 +72,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_action_items",
-            "description": "Создать, просмотреть или закрыть задачу (action item).",
+            "description": (
+                "Создать, просмотреть или закрыть задачу (action item). "
+                "Для action='complete' достаточно передать название или ключевые слова задачи "
+                "в поле title (UUID task_id знать необязательно)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -81,7 +86,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                     "title": {
                         "type": "string",
-                        "description": "Формулировка задачи (обязательно для create).",
+                        "description": (
+                            "Формулировка задачи (для create) или ключевые слова названия "
+                            "(для complete, если task_id неизвестен)."
+                        ),
                     },
                     "assignee": {
                         "type": "string",
@@ -93,7 +101,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                     "task_id": {
                         "type": "string",
-                        "description": "ID задачи (для action='complete').",
+                        "description": "Опциональный UUID задачи (для action='complete').",
                     },
                 },
                 "required": ["action"],
@@ -163,6 +171,28 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "delete_calendar_event",
+            "description": "Удалить или отменить запланированную встречу из календаря по названию.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Название или ключевые слова встречи для удаления.",
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Опциональная дата встречи (YYYY-MM-DD).",
+                    },
+                },
+                "required": ["summary"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_meeting_recording",
             "description": "Управлять режимом записи и транскрибации переговоров.",
             "parameters": {
@@ -216,6 +246,60 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_weather",
+            "description": (
+                "Узнать точную текущую погоду или прогноз на ближайшие 7 дней (Open-Meteo API). "
+                "Если пользователь не назвал город — НЕ подставляй Москву, оставь city пустым, "
+                "чтобы использовался настроенный или автоматически определённый город устройства."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "Название города (только если пользователь явно назвал его).",
+                    },
+                    "day": {
+                        "type": "string",
+                        "enum": ["now", "today", "tomorrow"],
+                        "description": "На когда нужен прогноз: now (сейчас), today или tomorrow.",
+                    },
+                    "days_ahead": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 6,
+                        "description": (
+                            "Смещение в днях от сегодня (0=сегодня, 1=завтра, 2=послезавтра, "
+                            "до 6 дней вперёд — используй для конкретных дней недели)."
+                        ),
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_device_location",
+            "description": "Сохранить текущий город устройства пользователя для точного прогноза погоды.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "Название города, например 'Санкт-Петербург' или 'Казань'.",
+                    },
+                },
+                "required": ["city"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_search",
             "description": (
                 "Найти актуальную публичную информацию в интернете (погода, курсы валют, "
@@ -261,6 +345,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                             "previous",
                             "stop",
                             "set_volume",
+                            "volume_up",
+                            "volume_down",
+                            "status",
                         ],
                     },
                     "query": {

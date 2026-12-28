@@ -67,10 +67,14 @@ class VoiceAssistantOrchestrator:
         self.config = config
         self.event_bus = event_bus or EventBus()
         self.state_machine = StateMachine(event_bus=self.event_bus)
-        self.hardware = hardware or MockHardware()
         self.db = db or Database(config.db_path)
         self.db.init_schema()
         self.repo = StorageRepository(self.db)
+        if hardware is not None:
+            self.hardware = hardware
+        else:
+            persisted_offline = bool(self.repo.get_setting("offline_mode", False))
+            self.hardware = MockHardware(offline=persisted_offline)
 
         self.model_manager = ModelManager(config)
         if stt is not None:
@@ -92,7 +96,11 @@ class VoiceAssistantOrchestrator:
             silence_ms=config.audio.vad_silence_ms,
         )
         self.tts = tts or create_tts(config.models.tts)
-        self.timer_manager = TimerManager(self.db, event_bus=self.event_bus)
+        self.timer_manager = TimerManager(
+            self.db,
+            event_bus=self.event_bus,
+            timezone=config.app.timezone,
+        )
         self.llm_client = llm_client or LlamaServerClient(config.models.llm)
 
         if rag_store is not None:
@@ -116,6 +124,11 @@ class VoiceAssistantOrchestrator:
         )
 
         self.post_process_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._interactive_idle = asyncio.Event()
+        self._interactive_idle.set()
+        self._active_interactive_turns = 0
+        self._enqueued_recovery_ids: set[str] = set()
+
         self.meeting_manager = MeetingSessionManager(
             config,
             repository=self.repo,
@@ -131,6 +144,7 @@ class VoiceAssistantOrchestrator:
             llm_client=self.llm_client,
             rag_store=self.rag_store,
             event_bus=self.event_bus,
+            interactive_idle=self._interactive_idle,
         )
 
         self.semantic_filter = SemanticToolFilter(
@@ -146,6 +160,7 @@ class VoiceAssistantOrchestrator:
             playback=self.playback,
             semantic_filter=self.semantic_filter,
         )
+        self.agent._offline_checker = self.privacy_gate.is_offline_active
         self.tool_registry = ToolRegistry(
             config,
             repository=self.repo,
@@ -162,6 +177,7 @@ class VoiceAssistantOrchestrator:
         self.model_manager.set_vad(self.vad)
         self.model_manager.set_wakeword(self.wakeword)
         self.model_manager.set_tts(self.tts)
+        self.model_manager.set_embedder(self.rag_store.embedder)
 
         self._stop_event = asyncio.Event()
         self._audio_queue: asyncio.Queue[AudioFrame] | None = None
@@ -278,6 +294,18 @@ class VoiceAssistantOrchestrator:
 
         return None
 
+    @contextlib.asynccontextmanager
+    async def interactive_turn(self):
+        """Give interactive voice/web turns priority over background Map-Reduce blocks."""
+        self._active_interactive_turns += 1
+        self._interactive_idle.clear()
+        try:
+            yield
+        finally:
+            self._active_interactive_turns = max(0, self._active_interactive_turns - 1)
+            if self._active_interactive_turns == 0:
+                self._interactive_idle.set()
+
     async def process_utterance_audio(
         self,
         utterance: np.ndarray,
@@ -303,7 +331,8 @@ class VoiceAssistantOrchestrator:
             )
         )
 
-        reply = await self.agent.handle_utterance(transcription.text)
+        async with self.interactive_turn():
+            reply = await self.agent.handle_utterance(transcription.text)
         await self.event_bus.publish(
             AssistantResponseEvent(
                 text=reply.text,
@@ -342,6 +371,16 @@ class VoiceAssistantOrchestrator:
                 self.meeting_processor.run_worker(self.post_process_queue, self._stop_event),
                 name="meeting-post-processor",
             )
+        # Auto-recover interrupted 'summarizing' meetings that already have transcribed segments
+        for m in self.repo.list_meetings(limit=20):
+            if (
+                m.status == "summarizing"
+                and m.id not in self._enqueued_recovery_ids
+                and self.repo.list_segments(m.id)
+            ):
+                self._enqueued_recovery_ids.add(m.id)
+                self.post_process_queue.put_nowait(m.id)
+                logger.info("Re-enqueued interrupted meeting for post-processing: %s", m.id)
 
     async def stop_background_workers(self) -> None:
         self._stop_event.set()

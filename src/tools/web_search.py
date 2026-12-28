@@ -3,6 +3,8 @@ from __future__ import annotations
 from html.parser import HTMLParser
 from typing import Any
 
+import httpx
+
 from config import WebSearchIntegrationConfig
 from core.privacy_gate import OfflineModeBlockedError, PrivacyGate, PrivacyPolicyBlockedError
 
@@ -91,6 +93,8 @@ class WebSearchTool:
             }
         except PrivacyPolicyBlockedError as exc:
             return {"ok": False, "error": str(exc)}
+        except httpx.HTTPError as exc:
+            return {"ok": False, "error": f"Веб-поиск временно недоступен: {exc}"}
 
     async def _search_searxng(self, query: str, max_results: int) -> dict[str, Any]:
         url = f"{self.config.searxng_url.rstrip('/')}/search"

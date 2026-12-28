@@ -57,6 +57,12 @@ class ModelManager:
     def get_tts(self) -> Any | None:
         return self._tts
 
+    def set_embedder(self, embedder: Any) -> None:
+        self._embedder = embedder
+
+    def get_embedder(self) -> Any | None:
+        return self._embedder
+
     def release_meeting_models(self) -> float:
         """Unload meeting-only models (e.g. Sortformer) after meeting ends and run GC."""
         if self._diarizer is not None:

@@ -307,3 +307,34 @@ def test_calendar_timers_and_interactive_command_tester_ui(tmp_path: Path) -> No
     vol_resp = client.post("/api/assistant/command", json={"text": "громкость 35%"})
     assert vol_resp.status_code == 200
     assert client.get("/api/status").json()["volume_percent"] == 35
+
+
+def test_meeting_audio_upload_and_inbox_import(tmp_path: Path) -> None:
+    app, _orch, _meeting_id, wav_path = _build_test_app(tmp_path)
+    client = TestClient(app)
+
+    # 1. Browser file upload via POST /api/meetings/upload
+    raw_wav = wav_path.read_bytes()
+    up_resp = client.post(
+        "/api/meetings/upload",
+        data={"title": "Загруженный созвон"},
+        files={"file": ("call_demo.wav", raw_wav, "audio/wav")},
+    )
+    assert up_resp.status_code == 200
+    created = up_resp.json()
+    assert created["title"] == "Загруженный созвон"
+    assert Path(created["audio_path"]).exists()
+
+    # 2. Import existing file from data/inbox_meetings via POST /api/meetings/import-inbox
+    imp_resp = client.post(
+        "/api/meetings/import-inbox",
+        json={"filename": "call_demo.wav", "title": "Из папки inbox"},
+    )
+    assert imp_resp.status_code == 200
+    assert imp_resp.json()["title"] == "Из папки inbox"
+
+    # /meetings page lists inbox files and remains Zero-CDN
+    page = client.get("/meetings")
+    assert page.status_code == 200
+    assert "call_demo.wav" in page.text
+    assert _EXTERNAL_ASSET_RE.search(page.text) is None

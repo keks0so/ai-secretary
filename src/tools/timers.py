@@ -5,6 +5,7 @@ import contextlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from core.events import EventBus, TimerFiredEvent
 from storage.db import Database
@@ -28,10 +29,12 @@ class TimerManager:
         event_bus: EventBus | None = None,
         *,
         poll_interval_sec: float = 0.2,
+        timezone: str = "Europe/Moscow",
     ) -> None:
         self.db = db
         self.event_bus = event_bus
         self.poll_interval_sec = poll_interval_sec
+        self.timezone = timezone
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
@@ -53,9 +56,9 @@ class TimerManager:
             trigger_iso = trigger_dt.isoformat()
         else:
             assert trigger_at_iso is not None
-            parsed = datetime.fromisoformat(trigger_at_iso)
+            parsed = datetime.fromisoformat(trigger_at_iso.strip().replace("Z", "+00:00"))
             if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=UTC)
+                parsed = parsed.replace(tzinfo=ZoneInfo(self.timezone))
             trigger_iso = parsed.astimezone(UTC).isoformat()
 
         timer_id = str(uuid.uuid4())

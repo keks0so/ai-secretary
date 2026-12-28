@@ -45,21 +45,32 @@ class OpenWakeWordDetector(BaseWakeWordDetector):
         self.threshold = threshold
         self.cooldown_sec = cooldown_sec
         self._model: Any = None
+        self._disabled = False
         self._buffer = np.zeros(0, dtype=np.float32)
         self._last_trigger_ts = 0.0
 
     def load(self) -> None:
-        if self._model is not None:
+        if self._model is not None or self._disabled:
             return
+        import logging
+
         from openwakeword.model import Model
 
         kwargs: dict[str, Any] = {"inference_framework": "onnx"}
         if self.model_path is not None and self.model_path.exists():
             kwargs["wakeword_models"] = [str(self.model_path)]
-        self._model = Model(**kwargs)
+        try:
+            self._model = Model(**kwargs)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "openWakeWord model unavailable (%s); continuing in Push-to-Talk mode.", exc
+            )
+            self._disabled = True
 
     def process_frame(self, samples: np.ndarray) -> WakeWordHit | None:
         self.load()
+        if self._model is None:
+            return None
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if len(arr) == 0:
             return None

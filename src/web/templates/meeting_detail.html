@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block title %}{{ meeting.title }} — PrivateDeskAI{% endblock %}
 {% block content %}
+{% if meeting.status in ['recording', 'transcribing', 'summarizing'] %}
+<div hx-get="/meetings/{{ meeting.id }}" hx-trigger="every 3s"
+     hx-select="main" hx-target="main" hx-swap="outerHTML">
+  <p class="badge warn">Идёт обработка ({{ meeting.status }})… страница обновится автоматически.</p>
+</div>
+{% endif %}
 <div style="display: flex; justify-content: space-between; align-items: center; gap: 1rem;">
   <div>
     <h2 style="margin-bottom: 0.25rem;">{{ meeting.title }}</h2>
@@ -10,7 +16,12 @@
       статус: <span class="badge">{{ meeting.status }}</span>
     </p>
   </div>
-  <a role="button" href="/api/meetings/{{ meeting.id }}/export.md">Экспорт .md</a>
+  <div style="display: flex; gap: 0.5rem; align-items: center;">
+    <form method="post" action="/api/meetings/{{ meeting.id }}/reprocess" style="margin: 0;">
+      <button type="submit" class="secondary">Пересобрать протокол</button>
+    </form>
+    <a role="button" href="/api/meetings/{{ meeting.id }}/export.md">Экспорт .md</a>
+  </div>
 </div>
 
 {% if audio_exists %}
@@ -24,6 +35,9 @@
 {% if meeting.error_message %}
 <article>
   <p><strong>Ошибка пост-обработки:</strong> {{ meeting.error_message }}</p>
+  <form method="post" action="/api/meetings/{{ meeting.id }}/reprocess" style="margin: 0;">
+    <button type="submit">Повторить пост-обработку</button>
+  </form>
 </article>
 {% endif %}
 

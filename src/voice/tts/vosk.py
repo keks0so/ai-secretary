@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+import gc
+import warnings
+from typing import Any
+
+import numpy as np
+
+from voice.tts.base import BaseTts, SynthesizedAudio
+from voice.tts.normalizer import normalize_russian_for_tts
+
+# Friendly Russian labels for vosk-model-tts-ru-0.7-multi speakers (0..4)
+VOSK_RU_SPEAKERS: dict[int, str] = {
+    0: "Ирина (женский, спокойный)",
+    1: "Наташа (женский, мягкий)",
+    2: "Алиса-стиль F03 (женский, чёткий)",
+    3: "Мужской M01 (нейтральный)",
+    4: "Мужской M02 (глубокий)",
+}
+
+
+class VoskTts(BaseTts):
+    """Local offline AlphaCephei Vosk Russian ONNX TTS (native Russian stresses, no PyTorch)."""
+
+    engine_name = "vosk"
+
+    def __init__(
+        self,
+        model_name: str = "vosk-model-tts-ru-0.7-multi",
+        *,
+        speaker_id: int = 1,
+        speech_rate: float = 1.0,
+    ) -> None:
+        self.model_name = model_name
+        self.speaker_id = int(speaker_id)
+        self.speech_rate = float(speech_rate)
+        self._model: Any = None
+        self._synth: Any = None
+        self._sample_rate = 22050
+
+    def load(self) -> None:
+        if self._synth is not None:
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            from vosk_tts import Model, Synth
+
+        self._model = Model(model_name=self.model_name)
+        cfg = getattr(self._model, "config", None) or {}
+        self._sample_rate = int((cfg.get("audio") or {}).get("sample_rate", 22050))
+        self._synth = Synth(self._model)
+
+    def set_speaker(self, speaker_id: int) -> None:
+        self.speaker_id = max(0, min(4, int(speaker_id)))
+
+    def synthesize(self, text: str) -> SynthesizedAudio:
+        cleaned = normalize_russian_for_tts(text)
+        if not cleaned:
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32), sample_rate=self._sample_rate
+            )
+
+        self.load()
+        raw = self._synth.synth_audio(
+            cleaned,
+            speaker_id=self.speaker_id,
+            speech_rate=self.speech_rate,
+        )
+        arr = np.asarray(raw)
+        if arr.dtype == np.int16:
+            samples = arr.astype(np.float32) / 32768.0
+        else:
+            samples = arr.astype(np.float32)
+            peak = float(np.max(np.abs(samples))) if len(samples) > 0 else 0.0
+            if peak > 1.0:
+                samples = samples / peak
+
+        # Gentle normalization to target peak 0.85 for consistent loudness
+        peak = float(np.max(np.abs(samples))) if len(samples) > 0 else 0.0
+        if peak > 1e-4:
+            samples = samples * (0.85 / peak)
+
+        return SynthesizedAudio(
+            samples=np.ascontiguousarray(samples, dtype=np.float32),
+            sample_rate=self._sample_rate,
+        )
+
+    def unload(self) -> None:
+        self._synth = None
+        self._model = None
+        gc.collect()

@@ -1,9 +1,45 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from brain.rag import HybridRagStore
 from storage.repositories import ActionItemRecord, StorageRepository
+
+_TOKEN_RE = re.compile(r"[^\W_]{3,}", flags=re.UNICODE)
+
+
+def _match_open_tasks_by_title(
+    open_items: list[ActionItemRecord],
+    query: str,
+) -> list[ActionItemRecord]:
+    """Match open tasks by normalized substring or token-stem overlap."""
+    norm_q = query.strip().lower().replace("ё", "е")
+    if not norm_q:
+        return []
+
+    # 1. Direct substring match first
+    direct = [item for item in open_items if norm_q in item.title.lower().replace("ё", "е")]
+    if direct:
+        return direct
+
+    # 2. Token-prefix overlap (handles Russian inflections like "спикерфон" / "спикерфону")
+    q_tokens = [tok[:5] for tok in _TOKEN_RE.findall(norm_q)]
+    if not q_tokens:
+        return []
+
+    scored: list[tuple[int, ActionItemRecord]] = []
+    for item in open_items:
+        haystack = f"{item.title} {item.assignee or ''}".lower().replace("ё", "е")
+        hits = sum(1 for tok in q_tokens if tok in haystack)
+        if hits > 0:
+            scored.append((hits, item))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best_score = scored[0][0]
+    return [item for score, item in scored if score == best_score]
 
 
 class ActionItemsTool:
@@ -84,11 +120,43 @@ class ActionItemsTool:
 
         if action == "complete":
             task_id = str(args.get("task_id") or "").strip()
-            if not task_id:
-                return {"ok": False, "error": "Для завершения задачи нужен task_id."}
-            updated = self.repo.update_action_item_status(task_id, "done")
+            title_query = str(args.get("title") or "").strip()
+
+            updated: ActionItemRecord | None = None
+            if task_id:
+                updated = self.repo.update_action_item_status(task_id, "done")
+
+            # Fallback: resolve open task by title (or non-UUID text passed in task_id)
             if updated is None:
-                return {"ok": False, "error": f"Задача '{task_id}' не найдена."}
+                lookup_query = title_query or task_id
+                if not lookup_query:
+                    return {
+                        "ok": False,
+                        "error": "Укажите название задачи или task_id для завершения.",
+                    }
+                open_items = self.repo.list_action_items(status="open", limit=50)
+                matches = _match_open_tasks_by_title(open_items, lookup_query)
+                if len(matches) == 1:
+                    updated = self.repo.update_action_item_status(matches[0].id, "done")
+                elif len(matches) > 1:
+                    return {
+                        "ok": False,
+                        "error": (
+                            "Найдено несколько похожих открытых задач. Уточните, какую именно "
+                            "отметить выполненной."
+                        ),
+                        "candidates": [
+                            {"task_id": m.id, "title": m.title, "assignee": m.assignee}
+                            for m in matches[:5]
+                        ],
+                    }
+                else:
+                    return {
+                        "ok": False,
+                        "error": f"Открытая задача «{lookup_query}» не найдена.",
+                    }
+
+            assert updated is not None
             self.index_action_item(updated)
             return {"ok": True, "task_id": updated.id, "title": updated.title, "status": "done"}
 

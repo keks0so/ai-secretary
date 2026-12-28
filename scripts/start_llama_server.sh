@@ -27,6 +27,6 @@ exec llama-server \
   --jinja \
   --chat-template-kwargs '{"enable_thinking": false}' \
   --parallel 1 \
-  --flash-attn \
+  --flash-attn on \
   --cache-type-k q8_0 \
   --cache-type-v q8_0

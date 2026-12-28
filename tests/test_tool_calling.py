@@ -225,7 +225,7 @@ async def test_sprint3_dod_offline_mode_blocks_web_search_and_logs_audit(tmp_pat
                                         "function": {
                                             "name": "web_search",
                                             "arguments": json.dumps(
-                                                {"query": "погода в Москве сегодня"},
+                                                {"query": "курс доллара сегодня"},
                                                 ensure_ascii=False,
                                             ),
                                         },
@@ -254,7 +254,7 @@ async def test_sprint3_dod_offline_mode_blocks_web_search_and_logs_audit(tmp_pat
         )
 
     orch = _make_orchestrator(tmp_path, llm_handler=_mock_llama, offline=True)
-    reply = await orch.agent.handle_utterance("Какая погода в Москве сегодня?")
+    reply = await orch.agent.handle_utterance("Какой сегодня курс доллара?")
 
     assert tool_result_seen["ok"] is False
     assert tool_result_seen["blocked_offline"] is True
@@ -267,12 +267,12 @@ async def test_sprint3_dod_offline_mode_blocks_web_search_and_logs_audit(tmp_pat
     assert len(audit_json) == 1
     assert audit_json[0]["module"] == "web_search"
     assert audit_json[0]["decision"] == "blocked_offline"
-    assert audit_json[0]["payload_preview"] == "погода в Москве сегодня"
+    assert audit_json[0]["payload_preview"] == "курс доллара сегодня"
 
     privacy_html = client.get("/privacy?decision=blocked_offline")
     assert privacy_html.status_code == 200
     assert "blocked_offline" in privacy_html.text
-    assert "погода в Москве сегодня" in privacy_html.text
+    assert "курс доллара сегодня" in privacy_html.text
 
     await orch.stop_background_workers()
 

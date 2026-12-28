@@ -11,6 +11,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class AppSection(BaseModel):
     name: str = "PrivateDeskAI"
     timezone: str = "Europe/Moscow"
+    location_city: str | None = None
+    location_lat: float | None = None
+    location_lon: float | None = None
     data_dir: Path = Path("./data")
     obsidian_export_dir: Path | None = None
     memory_profile: str = "8gb_target"
@@ -57,9 +60,9 @@ class LlmModelConfig(BaseModel):
     interactive_thinking: bool = False
     summary_thinking: bool = False
     max_tool_iterations: int = 4
-    summary_chunk_tokens: int = 2000
+    summary_chunk_tokens: int = 3000
     routing_mode: Literal["structured_output", "native_tools"] = "structured_output"
-    semantic_tool_top_k: int = Field(default=3, ge=1, le=9)
+    semantic_tool_top_k: int = Field(default=4, ge=1, le=12)
     semantic_tool_threshold: float = Field(default=0.22, ge=0.0, le=1.0)
     use_template_replies: bool = True
 
@@ -73,8 +76,11 @@ class EmbeddingsModelConfig(BaseModel):
 
 
 class TtsModelConfig(BaseModel):
-    engine: Literal["piper", "silero"] = "piper"
+    engine: Literal["vosk", "piper", "silero"] = "piper"
     voice_path: Path = Path("./models/piper/ru_RU-dmitri-medium.onnx")
+    vosk_model: str = "vosk-model-tts-ru-0.7-multi"
+    vosk_speaker_id: int = 2
+    speech_rate: float = 1.0
 
 
 class ModelsSection(BaseModel):
