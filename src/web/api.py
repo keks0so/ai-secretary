@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -12,6 +13,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response, Streami
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from core.events import AssistantResponseEvent, TranscriptReadyEvent
 from voice.meeting_pipeline import build_meeting_markdown, format_timestamp_ms
 from web.ws import LiveConnectionManager
 
@@ -71,6 +73,7 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             "state": orchestrator.state_machine.state.value,
             "muted": orchestrator.hardware.is_muted(),
             "offline": orchestrator.hardware.is_offline_mode(),
+            "volume_percent": int(round(orchestrator.playback.volume * 100)),
             "active_meeting_id": active.id if active else None,
             "active_meeting_title": active.title if active else None,
             "models": orchestrator.model_manager.status_summary(),
@@ -84,6 +87,9 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         live_segments = orchestrator.repo.list_segments(active.id) if active else []
         open_tasks = orchestrator.repo.list_action_items(status="open", limit=10)
         recent_meetings = orchestrator.repo.list_meetings(limit=5)
+        timers = orchestrator.repo.list_timers(limit=10)
+        calendar_events = orchestrator.repo.list_calendar_events(limit=8)
+        recent_notes = orchestrator.repo.list_notes(limit=5)
         return templates.TemplateResponse(
             request=request,
             name="dashboard.html",
@@ -93,6 +99,24 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
                 "live_segments": live_segments,
                 "open_tasks": open_tasks,
                 "recent_meetings": recent_meetings,
+                "timers": timers,
+                "calendar_events": calendar_events,
+                "recent_notes": recent_notes,
+            },
+        )
+
+    @app.get("/calendar", response_class=HTMLResponse)
+    async def page_calendar(request: Request) -> Response:
+        events = orchestrator.repo.list_calendar_events(limit=100)
+        timers = orchestrator.repo.list_timers(limit=50)
+        return templates.TemplateResponse(
+            request=request,
+            name="calendar.html",
+            context={
+                "active_nav": "calendar",
+                "status": _status_dict(),
+                "calendar_events": events,
+                "timers": timers,
             },
         )
 
@@ -493,6 +517,165 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
     async def api_privacy_audit(decision: str | None = Query(default=None)) -> dict[str, Any]:
         rows = orchestrator.repo.list_privacy_audit(decision=decision or None, limit=200)
         return {"items": [asdict(r) for r in rows]}
+
+    # --- Timers & Alarms ---
+
+    @app.get("/api/timers")
+    async def api_list_timers(
+        request: Request,
+        status: str | None = Query(default=None),
+    ) -> Any:
+        timers = orchestrator.repo.list_timers(status=status or None, limit=50)
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/timers_list.html",
+                context={"timers": timers},
+            )
+        return {"items": timers}
+
+    @app.post("/api/timers")
+    async def api_create_timer(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        raw_dur = payload.get("duration_seconds")
+        trigger_at_iso = str(payload.get("trigger_at_iso") or "").strip() or None
+        label = str(payload.get("label") or "Таймер").strip() or "Таймер"
+        dur_sec = int(raw_dur) if raw_dur not in (None, "") else None
+        if dur_sec is None and not trigger_at_iso:
+            raise HTTPException(
+                status_code=422, detail="duration_seconds or trigger_at_iso is required"
+            )
+        rec = orchestrator.timer_manager.set_timer(
+            duration_seconds=dur_sec,
+            trigger_at_iso=trigger_at_iso,
+            label=label,
+        )
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/timers_list.html",
+                context={"timers": orchestrator.repo.list_timers(limit=50)},
+            )
+        return asdict(rec)
+
+    @app.delete("/api/timers/{timer_id}")
+    async def api_cancel_timer(request: Request, timer_id: str) -> Any:
+        cancelled = orchestrator.repo.cancel_timer_by_id(timer_id)
+        if not cancelled:
+            raise HTTPException(status_code=404, detail="Active timer not found")
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/timers_list.html",
+                context={"timers": orchestrator.repo.list_timers(limit=50)},
+            )
+        return {"cancelled": True, "id": timer_id}
+
+    # --- Calendar ---
+
+    @app.get("/api/calendar")
+    async def api_list_calendar(
+        request: Request,
+        start_date: str | None = Query(default=None),
+        end_date: str | None = Query(default=None),
+    ) -> Any:
+        events = orchestrator.repo.list_calendar_events(
+            start_date=start_date, end_date=end_date, limit=100
+        )
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/calendar_list.html",
+                context={"calendar_events": events},
+            )
+        return {"items": [asdict(e) for e in events]}
+
+    @app.post("/api/calendar")
+    async def api_create_calendar(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        summary = str(payload.get("summary") or "").strip()
+        start_iso = str(payload.get("start_iso") or "").strip()
+        if not summary or not start_iso:
+            raise HTTPException(status_code=422, detail="summary and start_iso are required")
+        duration = int(payload.get("duration_minutes") or 60)
+        description = str(payload.get("description") or "").strip()
+        raw_att = payload.get("attendees") or []
+        if isinstance(raw_att, str):
+            attendees = [a.strip() for a in raw_att.split(",") if a.strip()]
+        else:
+            attendees = [str(a).strip() for a in raw_att if str(a).strip()]
+
+        start_dt = datetime.fromisoformat(start_iso)
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=UTC)
+        end_iso = (start_dt + timedelta(minutes=duration)).isoformat(timespec="seconds")
+
+        ev = orchestrator.repo.create_calendar_event(
+            summary=summary,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            duration_minutes=duration,
+            description=description,
+            attendees=attendees,
+            source="local",
+        )
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/calendar_list.html",
+                context={"calendar_events": orchestrator.repo.list_calendar_events(limit=100)},
+            )
+        return asdict(ev)
+
+    @app.delete("/api/calendar/{event_id}")
+    async def api_delete_calendar(request: Request, event_id: str) -> Any:
+        deleted = orchestrator.repo.delete_calendar_event(event_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Calendar event not found")
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/calendar_list.html",
+                context={"calendar_events": orchestrator.repo.list_calendar_events(limit=100)},
+            )
+        return {"deleted": True, "id": event_id}
+
+    # --- Interactive Command Tester (Web -> FastRouter / Semantic Filter / LLM) ---
+
+    @app.post("/api/assistant/command")
+    async def api_assistant_command(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="text is required")
+
+        await orchestrator.event_bus.publish(
+            TranscriptReadyEvent(text=text, elapsed_sec=0.0, engine="web_input")
+        )
+        reply = await orchestrator.agent.handle_utterance(text)
+        await orchestrator.event_bus.publish(
+            AssistantResponseEvent(
+                text=reply.text,
+                handled_by=reply.handled_by,
+                silent=reply.silent,
+                latency_sec=reply.latency_sec,
+            )
+        )
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request=request,
+                name="partials/command_result.html",
+                context={
+                    "command_text": text,
+                    "reply": reply,
+                    "status": _status_dict(),
+                    "timers": orchestrator.repo.list_timers(limit=10),
+                    "calendar_events": orchestrator.repo.list_calendar_events(limit=8),
+                    "open_tasks": orchestrator.repo.list_action_items(status="open", limit=10),
+                    "recent_notes": orchestrator.repo.list_notes(limit=5),
+                },
+            )
+        return asdict(reply)
 
     # --- Live WebSocket ---
 

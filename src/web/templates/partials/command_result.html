@@ -1,0 +1,34 @@
+<div class="segment-row">
+  <div>
+    <strong>Команда:</strong> {{ command_text }}
+    <span class="badge {% if reply.handled_by == 'error' %}danger{% else %}ok{% endif %}">
+      {{ reply.handled_by }}
+    </span>
+    <span class="muted">
+      {{ (reply.latency_sec * 1000) | round(0) | int }} мс ·
+      LLM вызовов: {{ reply.llm_calls }}
+      {% if reply.used_template_reply %} · шаблонный ответ{% endif %}
+      {% if reply.selected_tools %} · фильтр инструментов: {{ reply.selected_tools | join(", ") }}{% endif %}
+    </span>
+  </div>
+  <div style="margin-top: 0.25rem;">
+    <strong>Ответ:</strong> {{ reply.text if reply.text else "(тихое действие выполнено)" }}
+  </div>
+</div>
+
+{% set oob = true %}
+{% include "partials/status_bar.html" %}
+{% include "partials/timers_list.html" %}
+{% include "partials/calendar_list.html" %}
+{% include "partials/action_items_list.html" %}
+<div id="dashboard-notes" hx-swap-oob="innerHTML">
+  {% if recent_notes %}
+    {% for note in recent_notes %}
+      <div class="segment-row">
+        <strong>{{ note.title }}</strong>: {{ note.content }}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Заметок пока нет.</p>
+  {% endif %}
+</div>

@@ -75,6 +75,8 @@ def _make_config(tmp_path: Path) -> AppConfig:
                 base_url="http://127.0.0.1:8081/v1",
                 model_name="Qwen3-4B-Q4_K_M",
                 interactive_thinking=False,
+                routing_mode="native_tools",
+                use_template_replies=False,
             )
         ),
     )

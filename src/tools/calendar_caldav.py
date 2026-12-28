@@ -9,6 +9,7 @@ from typing import Any
 
 from config import CalDavIntegrationConfig
 from core.privacy_gate import OfflineModeBlockedError, PrivacyGate, PrivacyPolicyBlockedError
+from storage.repositories import StorageRepository
 
 _CALDAV_REPORT_TEMPLATE = """<?xml version="1.0" encoding="utf-8" ?>
 <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
@@ -132,16 +133,18 @@ def parse_caldav_multistatus(xml_text: str) -> list[dict[str, str]]:
 
 
 class CalDavCalendarTool:
-    """CalDAV calendar client strictly routed through PrivacyGate."""
+    """CalDAV calendar client strictly routed through PrivacyGate, with local SQLite fallback."""
 
     def __init__(
         self,
         config: CalDavIntegrationConfig,
         *,
         privacy_gate: PrivacyGate,
+        repository: StorageRepository | None = None,
     ) -> None:
         self.config = config
         self.privacy_gate = privacy_gate
+        self.repo = repository
 
     def _get_auth(self) -> tuple[str, str] | None:
         if not self.config.username:
@@ -149,8 +152,12 @@ class CalDavCalendarTool:
         password = os.environ.get(self.config.password_env, "")
         return (self.config.username, password)
 
+    @property
+    def _caldav_remote_enabled(self) -> bool:
+        return bool(self.config.enabled and self.config.url)
+
     def _check_enabled(self) -> dict[str, Any] | None:
-        if not self.config.enabled or not self.config.url:
+        if not self._caldav_remote_enabled and self.repo is None:
             return {
                 "ok": False,
                 "error": "Интеграция CalDAV отключена в config.yaml.",
@@ -169,16 +176,44 @@ class CalDavCalendarTool:
 
         duration_minutes = int(args.get("duration_minutes") or 60)
         description = str(args.get("description") or "").strip()
-        attendees = args.get("attendees") or []
+        raw_attendees = args.get("attendees") or []
+        attendees = [str(a) for a in raw_attendees] if isinstance(raw_attendees, list) else []
+
+        start_dt = datetime.fromisoformat(start_iso)
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=UTC)
+        end_iso = (start_dt + timedelta(minutes=duration_minutes)).isoformat(timespec="seconds")
 
         uid = f"{uuid.uuid4()}@privatedesk.local"
+        if not self._caldav_remote_enabled:
+            assert self.repo is not None
+            rec = self.repo.create_calendar_event(
+                summary=summary,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                duration_minutes=duration_minutes,
+                description=description,
+                attendees=attendees,
+                source="local",
+                event_id=uid,
+            )
+            return {
+                "ok": True,
+                "uid": rec.id,
+                "summary": rec.summary,
+                "start_iso": rec.start_iso,
+                "end_iso": rec.end_iso,
+                "duration_minutes": rec.duration_minutes,
+                "source": "local",
+            }
+
         ics_body = build_vevent_ics(
             uid=uid,
             summary=summary,
             start_iso=start_iso,
             duration_minutes=duration_minutes,
             description=description,
-            attendees=attendees if isinstance(attendees, list) else [],
+            attendees=attendees,
         )
         event_url = f"{self.config.url.rstrip('/')}/{uid}.ics"
 
@@ -207,12 +242,24 @@ class CalDavCalendarTool:
                 "ok": False,
                 "error": f"CalDAV сервер вернул статус {resp.status_code}.",
             }
+        if self.repo is not None:
+            self.repo.create_calendar_event(
+                summary=summary,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                duration_minutes=duration_minutes,
+                description=description,
+                attendees=attendees,
+                source="caldav",
+                event_id=uid,
+            )
         return {
             "ok": True,
             "uid": uid,
             "summary": summary,
             "start_iso": start_iso,
             "duration_minutes": duration_minutes,
+            "source": "caldav",
         }
 
     async def list_events(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -224,6 +271,27 @@ class CalDavCalendarTool:
         end_date = str(args.get("end_date") or "").strip()
         if not start_date or not end_date:
             return {"ok": False, "error": "Нужны start_date и end_date (YYYY-MM-DD)."}
+
+        if not self._caldav_remote_enabled:
+            assert self.repo is not None
+            local_items = self.repo.list_calendar_events(start_date=start_date, end_date=end_date)
+            return {
+                "ok": True,
+                "source": "local",
+                "start_date": start_date,
+                "end_date": end_date,
+                "count": len(local_items),
+                "events": [
+                    {
+                        "uid": e.id,
+                        "summary": e.summary,
+                        "start": e.start_iso,
+                        "end": e.end_iso,
+                        "description": e.description,
+                    }
+                    for e in local_items
+                ],
+            }
 
         start_dt = datetime.fromisoformat(f"{start_date}T00:00:00+00:00")
         end_dt = datetime.fromisoformat(f"{end_date}T23:59:59+00:00")

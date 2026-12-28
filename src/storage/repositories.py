@@ -101,6 +101,19 @@ class PrivacyAuditRecord:
     bytes_sent: int
 
 
+@dataclass(slots=True)
+class CalendarEventRecord:
+    id: str
+    summary: str
+    start_iso: str
+    end_iso: str
+    duration_minutes: int
+    description: str
+    attendees: list[str]
+    source: str
+    created_at: str
+
+
 class StorageRepository:
     """Typed CRUD data-access layer over the SQLite schema."""
 
@@ -647,6 +660,107 @@ class StorageRepository:
             for r in rows
         ]
 
+    # --- Calendar Events (local / mirror) ---
+
+    def create_calendar_event(
+        self,
+        *,
+        summary: str,
+        start_iso: str,
+        end_iso: str,
+        duration_minutes: int = 60,
+        description: str = "",
+        attendees: list[str] | None = None,
+        source: str = "local",
+        event_id: str | None = None,
+    ) -> CalendarEventRecord:
+        eid = event_id or str(uuid.uuid4())
+        att_list = [a.strip() for a in (attendees or []) if a.strip()]
+        with self.db.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO calendar_events (
+                    id, summary, start_iso, end_iso, duration_minutes,
+                    description, attendees, source
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    summary.strip(),
+                    start_iso,
+                    end_iso,
+                    int(duration_minutes),
+                    description.strip(),
+                    json.dumps(att_list, ensure_ascii=False),
+                    source,
+                ),
+            )
+            row = conn.execute("SELECT * FROM calendar_events WHERE id = ?", (eid,)).fetchone()
+        return self._row_to_calendar_event(row)
+
+    def list_calendar_events(
+        self,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 100,
+    ) -> list[CalendarEventRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_date:
+            clauses.append("substr(start_iso, 1, 10) >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("substr(start_iso, 1, 10) <= ?")
+            params.append(end_date)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM calendar_events {where_sql} ORDER BY start_iso ASC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_calendar_event(r) for r in rows]
+
+    def delete_calendar_event(self, event_id: str) -> bool:
+        with self.db.connection() as conn:
+            cur = conn.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
+            return cur.rowcount > 0
+
+    def list_timers(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self.db.connection() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, trigger_at, kind, status, created_at
+                    FROM timers WHERE status = ?
+                    ORDER BY trigger_at ASC LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, trigger_at, kind, status, created_at
+                    FROM timers
+                    ORDER BY
+                        CASE status WHEN 'active' THEN 0 WHEN 'fired' THEN 1 ELSE 2 END,
+                        trigger_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cancel_timer_by_id(self, timer_id: str) -> bool:
+        with self.db.connection() as conn:
+            cur = conn.execute(
+                "UPDATE timers SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+                (timer_id,),
+            )
+            return cur.rowcount > 0
+
     # --- Settings ---
 
     def set_setting(self, key: str, value: Any) -> None:
@@ -738,4 +852,18 @@ class StorageRepository:
             aliases=json.loads(row["aliases"]),
             category=row["category"],
             description=row["description"],
+        )
+
+    @staticmethod
+    def _row_to_calendar_event(row: sqlite3.Row) -> CalendarEventRecord:
+        return CalendarEventRecord(
+            id=row["id"],
+            summary=row["summary"],
+            start_iso=row["start_iso"],
+            end_iso=row["end_iso"],
+            duration_minutes=int(row["duration_minutes"]),
+            description=row["description"] or "",
+            attendees=json.loads(row["attendees"]),
+            source=row["source"],
+            created_at=row["created_at"],
         )

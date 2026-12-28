@@ -44,6 +44,10 @@ models:
     summary_thinking: false
     max_tool_iterations: 4
     summary_chunk_tokens: 2000
+    routing_mode: "structured_output"  # "structured_output" | "native_tools"
+    semantic_tool_top_k: 3
+    semantic_tool_threshold: 0.22
+    use_template_replies: true
 
   embeddings:
     engine: "e5-small"             # "e5-small" (384d, 8GB профиль)

@@ -1,4 +1,4 @@
-<div id="status-bar" class="status-bar">
+<div id="status-bar" class="status-bar"{% if oob %} hx-swap-oob="outerHTML"{% endif %}>
   <div class="status-pills">
     <span id="device-state-badge" class="badge state-{{ status.state | lower }}">
       {{ status.state }}
@@ -8,6 +8,9 @@
     </span>
     <span class="badge {% if status.offline %}warn{% else %}ok{% endif %}">
       {% if status.offline %}OFFLINE{% else %}ONLINE{% endif %}
+    </span>
+    <span class="muted">
+      Громкость: {{ status.volume_percent }}%
     </span>
     <span class="muted">
       RAM: {{ status.models.rss_mb }} / {{ status.models.budget_mb }} МБ

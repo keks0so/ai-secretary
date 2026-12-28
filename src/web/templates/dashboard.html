@@ -4,9 +4,20 @@
 <div hx-ext="ws" ws-connect="/ws/live?mode=htmx">
   {% include "partials/status_bar.html" %}
 
+  <article>
+    <header><strong>Тест голосовой/текстовой команды</strong> (проходит через FastRouter → Semantic Filter → LLM)</header>
+    <form hx-post="/api/assistant/command" hx-target="#command-result" hx-swap="innerHTML"
+          hx-on::after-request="this.reset()" style="display: flex; gap: 0.5rem; margin-bottom: 0.5rem;">
+      <input type="text" name="text" required style="margin-bottom: 0;"
+             placeholder="Например: поставь таймер на 15 секунд / сколько времени / запиши заметку...">
+      <button type="submit" style="width: auto; margin-bottom: 0; white-space: nowrap;">Отправить</button>
+    </form>
+    <div id="command-result"></div>
+  </article>
+
   <div class="grid">
     <section>
-      <h3>Живая лента</h3>
+      <h3>Живая лента (STT / Ответы / Встреча)</h3>
       <div id="live-transcript" class="live-feed">
         {% if live_segments %}
           {% for seg in live_segments %}
@@ -19,9 +30,25 @@
           {% endfor %}
         {% else %}
           <p id="live-transcript-empty" class="muted">
-            Ожидание голосовой команды или старта записи встречи…
+            Ожидание голосовой команды, тестового ввода или старта записи встречи…
           </p>
         {% endif %}
+      </div>
+    </section>
+
+    <section>
+      <h3>Таймеры и будильники</h3>
+      <div hx-get="/api/timers" hx-trigger="every 3s" hx-swap="innerHTML">
+        {% include "partials/timers_list.html" %}
+      </div>
+    </section>
+  </div>
+
+  <div class="grid" style="margin-top: 1.5rem;">
+    <section>
+      <h3>Ближайшие события календаря</h3>
+      <div id="dashboard-calendar">
+        {% include "partials/calendar_list.html" %}
       </div>
     </section>
 
@@ -31,32 +58,47 @@
     </section>
   </div>
 
-  <section style="margin-top: 1.5rem;">
-    <h3>Последние встречи</h3>
-    {% if recent_meetings %}
-      <table>
-        <thead>
-          <tr>
-            <th>Название</th>
-            <th>Дата</th>
-            <th>Статус</th>
-            <th>Экспорт</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for m in recent_meetings %}
-            <tr>
-              <td><a href="/meetings/{{ m.id }}">{{ m.title }}</a></td>
-              <td>{{ m.started_at }}</td>
-              <td><span class="badge">{{ m.status }}</span></td>
-              <td><a href="/api/meetings/{{ m.id }}/export.md">.md</a></td>
-            </tr>
+  <div class="grid" style="margin-top: 1.5rem;">
+    <section>
+      <h3>Последние заметки</h3>
+      <div id="dashboard-notes">
+        {% if recent_notes %}
+          {% for note in recent_notes %}
+            <div class="segment-row">
+              <strong>{{ note.title }}</strong>: {{ note.content }}
+            </div>
           {% endfor %}
-        </tbody>
-      </table>
-    {% else %}
-      <p class="muted">Записанных встреч пока нет.</p>
-    {% endif %}
-  </section>
+        {% else %}
+          <p class="muted">Заметок пока нет.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section>
+      <h3>Последние встречи</h3>
+      {% if recent_meetings %}
+        <table>
+          <thead>
+            <tr>
+              <th>Название</th>
+              <th>Статус</th>
+              <th>Экспорт</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for m in recent_meetings %}
+              <tr>
+                <td><a href="/meetings/{{ m.id }}">{{ m.title }}</a></td>
+                <td><span class="badge">{{ m.status }}</span></td>
+                <td><a href="/api/meetings/{{ m.id }}/export.md">.md</a></td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="muted">Записанных встреч пока нет.</p>
+      {% endif %}
+    </section>
+  </div>
 </div>
 {% endblock %}

@@ -58,6 +58,10 @@ class LlmModelConfig(BaseModel):
     summary_thinking: bool = False
     max_tool_iterations: int = 4
     summary_chunk_tokens: int = 2000
+    routing_mode: Literal["structured_output", "native_tools"] = "structured_output"
+    semantic_tool_top_k: int = Field(default=3, ge=1, le=9)
+    semantic_tool_threshold: float = Field(default=0.22, ge=0.0, le=1.0)
+    use_template_replies: bool = True
 
 
 class EmbeddingsModelConfig(BaseModel):

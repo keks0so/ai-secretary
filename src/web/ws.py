@@ -132,13 +132,33 @@ class LiveConnectionManager:
                 "</div>"
             )
 
+        if isinstance(event, TranscriptReadyEvent) and event.text:
+            text = html.escape(event.text)
+            engine = html.escape(event.engine or "stt")
+            return (
+                '<div id="live-transcript-empty" hx-swap-oob="delete"></div>'
+                '<div id="live-transcript" hx-swap-oob="beforeend">'
+                f'<div class="segment-row">'
+                f"<strong>Вы ({engine}):</strong> {text}</div></div>"
+            )
+
         if isinstance(event, AssistantResponseEvent) and event.text:
             text = html.escape(event.text)
             source = html.escape(event.handled_by)
             return (
+                '<div id="live-transcript-empty" hx-swap-oob="delete"></div>'
                 '<div id="live-transcript" hx-swap-oob="beforeend">'
                 f'<div class="segment-row assistant-msg">'
                 f"<strong>Ассистент ({source}):</strong> {text}</div></div>"
+            )
+
+        if isinstance(event, TimerFiredEvent):
+            label = html.escape(event.label or "Таймер")
+            return (
+                '<div id="live-transcript-empty" hx-swap-oob="delete"></div>'
+                '<div id="live-transcript" hx-swap-oob="beforeend">'
+                f'<div class="segment-row">'
+                f"<strong>Таймер сработал:</strong> {label}</div></div>"
             )
 
         return ""

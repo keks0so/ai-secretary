@@ -134,7 +134,15 @@ def test_zero_cdn_and_all_html_pages_and_vendor_assets(tmp_path: Path) -> None:
         assert len(resp.content) > 100
 
     # Every HTML page must render 200 OK with ZERO external script/link/img URLs
-    for page in ("/", "/meetings", f"/meetings/{meeting_id}", "/notes", "/glossary", "/privacy"):
+    for page in (
+        "/",
+        "/meetings",
+        f"/meetings/{meeting_id}",
+        "/calendar",
+        "/notes",
+        "/glossary",
+        "/privacy",
+    ):
         resp = client.get(page)
         assert resp.status_code == 200, f"Failed on {page}"
         assert _EXTERNAL_ASSET_RE.search(resp.text) is None, f"External CDN URL found in {page}!"
@@ -251,3 +259,51 @@ def test_hardware_notes_glossary_action_items_and_ws_live(tmp_path: Path) -> Non
         assert 'id="live-transcript"' in htmx_msg
         assert "hx-swap-oob" in htmx_msg
         assert "Живая реплика в WebSocket" in htmx_msg
+
+
+def test_calendar_timers_and_interactive_command_tester_ui(tmp_path: Path) -> None:
+    app, orch, _meeting_id, _wav = _build_test_app(tmp_path)
+    client = TestClient(app)
+
+    # 1. Interactive command tester executes FastRouter timer command & updates timers/status OOB
+    cmd_resp = client.post(
+        "/api/assistant/command",
+        data={"text": "поставь таймер на 15 секунд"},
+        headers={"HX-Request": "true"},
+    )
+    assert cmd_resp.status_code == 200
+    assert "fast_router" in cmd_resp.text
+    assert "Поставил таймер на 15 секунд." in cmd_resp.text
+    assert 'id="timers-list" hx-swap-oob="outerHTML"' in cmd_resp.text
+
+    timers = client.get("/api/timers").json()["items"]
+    assert len(timers) == 1
+    assert timers[0]["status"] == "active"
+
+    # Cancel timer via API
+    del_t = client.delete(f"/api/timers/{timers[0]['id']}")
+    assert del_t.status_code == 200 and del_t.json()["cancelled"] is True
+
+    # 2. Local calendar CRUD via REST & HTMX
+    ev = client.post(
+        "/api/calendar",
+        json={
+            "summary": "Синк с командой",
+            "start_iso": "2026-12-29T15:00:00+03:00",
+            "duration_minutes": 45,
+            "attendees": ["Иван", "Мария"],
+        },
+    ).json()
+    assert ev["summary"] == "Синк с командой"
+    assert ev["source"] == "local"
+
+    cal_page = client.get("/calendar")
+    assert cal_page.status_code == 200
+    assert "Синк с командой" in cal_page.text
+
+    assert client.delete(f"/api/calendar/{ev['id']}").json()["deleted"] is True
+
+    # 3. Volume command updates status_bar volume_percent
+    vol_resp = client.post("/api/assistant/command", json={"text": "громкость 35%"})
+    assert vol_resp.status_code == 200
+    assert client.get("/api/status").json()["volume_percent"] == 35

@@ -1,4 +1,4 @@
-<div id="action-items-list">
+<div id="action-items-list"{% if oob %} hx-swap-oob="outerHTML"{% endif %}>
   {% set items = action_items if action_items is defined else open_tasks %}
   {% if items %}
     {% for item in items %}

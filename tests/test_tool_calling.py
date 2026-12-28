@@ -68,7 +68,13 @@ def _make_orchestrator(
     cfg = AppConfig(
         app=AppSection(data_dir=tmp_path, obsidian_export_dir=tmp_path / "obsidian"),
         audio=AudioSection(sample_rate=16000, frame_ms=32),
-        models=ModelsSection(llm=LlmModelConfig(base_url="http://127.0.0.1:8081/v1")),
+        models=ModelsSection(
+            llm=LlmModelConfig(
+                base_url="http://127.0.0.1:8081/v1",
+                routing_mode="native_tools",
+                use_template_replies=False,
+            )
+        ),
         integrations=IntegrationsSection(
             caldav=CalDavIntegrationConfig(
                 enabled=caldav_enabled,

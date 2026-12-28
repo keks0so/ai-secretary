@@ -61,7 +61,7 @@ def test_migration_001_init_file_db_and_idempotency(tmp_path: Path) -> None:
     applied_first = db.init_schema()
     applied_second = db.init_schema()
 
-    assert applied_first == ["001_init.sql"]
+    assert applied_first == ["001_init.sql", "002_local_calendar.sql"]
     assert applied_second == []
     assert db.get_vec_version().startswith("v")
 

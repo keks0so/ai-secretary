@@ -35,6 +35,7 @@ class ToolRegistry:
         self.calendar_tool = CalDavCalendarTool(
             config.integrations.caldav,
             privacy_gate=privacy_gate,
+            repository=repository,
         )
         self.web_search_tool = WebSearchTool(
             config.integrations.web_search,

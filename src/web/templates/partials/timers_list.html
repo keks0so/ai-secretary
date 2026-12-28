@@ -1,0 +1,22 @@
+<div id="timers-list"{% if oob %} hx-swap-oob="outerHTML"{% endif %}>
+  {% if timers %}
+    {% for t in timers %}
+      <div class="segment-row" style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;">
+        <div>
+          <strong>{{ t.label }}</strong>
+          <span class="badge {% if t.status == 'active' %}warn{% elif t.status == 'fired' %}ok{% endif %}">
+            {{ t.status }}
+          </span>
+          <div class="muted" style="font-size: 0.85rem;">Срабатывание (UTC): {{ t.trigger_at }}</div>
+        </div>
+        {% if t.status == 'active' %}
+          <button class="secondary outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;"
+                  hx-delete="/api/timers/{{ t.id }}"
+                  hx-target="#timers-list" hx-swap="outerHTML">Отменить</button>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Таймеров пока нет. Попробуйте команду «поставь таймер на 15 секунд».</p>
+  {% endif %}
+</div>

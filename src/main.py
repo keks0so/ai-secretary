@@ -16,6 +16,7 @@ from brain.agent import AgentReply, VoiceAgentLoop
 from brain.llm_client import LlamaServerClient
 from brain.meeting_processor import MeetingPostProcessor
 from brain.rag import HybridRagStore, create_embedder
+from brain.semantic_router import SemanticToolFilter
 from config import AppConfig, load_config
 from core.events import (
     AssistantResponseEvent,
@@ -132,12 +133,18 @@ class VoiceAssistantOrchestrator:
             event_bus=self.event_bus,
         )
 
+        self.semantic_filter = SemanticToolFilter(
+            self.rag_store.embedder,
+            top_k=config.models.llm.semantic_tool_top_k,
+            threshold=config.models.llm.semantic_tool_threshold,
+        )
         self.agent = VoiceAgentLoop(
             config,
             llm_client=self.llm_client,
             timer_manager=self.timer_manager,
             hardware=self.hardware,
             playback=self.playback,
+            semantic_filter=self.semantic_filter,
         )
         self.tool_registry = ToolRegistry(
             config,

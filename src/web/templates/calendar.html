@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Календарь и таймеры — PrivateDeskAI{% endblock %}
+{% block content %}
+<div class="grid">
+  <section>
+    <h2>Календарь событий</h2>
+    <form hx-post="/api/calendar" hx-target="#calendar-list" hx-swap="outerHTML"
+          hx-on::after-request="this.reset()">
+      <input type="text" name="summary" placeholder="Название встречи (напр. Синк с Иваном)" required>
+      <div class="grid">
+        <input type="datetime-local" name="start_iso" required>
+        <input type="number" name="duration_minutes" value="60" min="5" max="480" placeholder="Минут">
+      </div>
+      <input type="text" name="attendees" placeholder="Участники через запятую (опционально)">
+      <button type="submit">Добавить в календарь</button>
+    </form>
+    {% include "partials/calendar_list.html" %}
+  </section>
+
+  <section>
+    <h2>Таймеры и напоминания</h2>
+    <form hx-post="/api/timers" hx-target="#timers-list" hx-swap="outerHTML"
+          hx-on::after-request="this.reset()">
+      <div class="grid">
+        <input type="text" name="label" placeholder="Название (напр. Чай / Созвон)" required>
+        <input type="number" name="duration_seconds" value="30" min="1" placeholder="Секунд" required>
+      </div>
+      <button type="submit">Поставить таймер</button>
+    </form>
+    <div hx-get="/api/timers" hx-trigger="every 2s" hx-swap="innerHTML">
+      {% include "partials/timers_list.html" %}
+    </div>
+  </section>
+</div>
+{% endblock %}

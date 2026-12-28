@@ -1,0 +1,24 @@
+<div id="calendar-list"{% if oob %} hx-swap-oob="outerHTML"{% endif %}>
+  {% if calendar_events %}
+    {% for ev in calendar_events %}
+      <div class="segment-row" style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;">
+        <div>
+          <strong>{{ ev.summary }}</strong>
+          <span class="badge">{{ ev.source }}</span>
+          <div class="muted" style="font-size: 0.85rem;">
+            {{ ev.start_iso }} · {{ ev.duration_minutes }} мин.
+            {% if ev.attendees %} · {{ ev.attendees | join(", ") }}{% endif %}
+          </div>
+          {% if ev.description %}
+            <div style="font-size: 0.9rem;">{{ ev.description }}</div>
+          {% endif %}
+        </div>
+        <button class="secondary outline" style="width: auto; padding: 0.2rem 0.6rem; margin: 0;"
+                hx-delete="/api/calendar/{{ ev.id }}"
+                hx-target="#calendar-list" hx-swap="outerHTML">Удалить</button>
+      </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted">Событий в календаре пока нет.</p>
+  {% endif %}
+</div>
