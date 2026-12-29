@@ -69,26 +69,20 @@ class _DummyTts(BaseTts):
 # --- Wave 1 (P0) Tests ---
 
 
-def test_fast_router_guards_and_multiword_cities() -> None:
+def test_fast_router_guards_and_hardware_reflexes() -> None:
     router = FastRouter()
 
-    # Must NOT hijack calendar meeting creation into a timer!
+    # Must NOT hijack semantic/open-ended queries (calendar, search, weather) -> go to LLM!
     assert router.route("Поставь встречу на 30 минут завтра") is None
-    # Must NOT hijack recording playback/search into starting a new meeting recording!
     assert router.route("Включи запись про проект Альфа") is None
-    # Must NOT answer weekday forecast with day='now' -> pass to LLM + WeatherTool(days_ahead)
     assert router.route("Какая погода будет в Питере в субботу?") is None
+    assert router.route("Какая сейчас погода в Нижнем Новгороде?") is None
+    assert router.route("Что на улицу надеть, чтобы комфортно было?") is None
 
-    # Multi-word & hyphenated Russian cities parsed intact
-    m_nn = router.route("Какая сейчас погода в Нижнем Новгороде?")
-    assert m_nn is not None and m_nn.intent == "weather_query"
-    assert m_nn.params["city"] == "Нижнем Новгороде"
-
-    m_rnd = router.route("Какая погода в Ростове-на-Дону?")
-    assert m_rnd is not None and m_rnd.intent == "weather_query"
-    assert m_rnd.params["city"] == "Ростове-на-Дону"
-
-    # Relative volume & dictaphone intents
+    # Spoken Russian word volume & relative volume & dictaphone reflexes
+    m_word = router.route("громкость на тридцать процентов")
+    assert m_word is not None and m_word.intent == "set_volume"
+    assert m_word.params["volume_percent"] == 30
     m_down = router.route("Сделай потише")
     assert m_down is not None and m_down.intent == "adjust_volume" and m_down.params["delta"] < 0
     m_up = router.route("Сделай громче")
@@ -114,11 +108,11 @@ def test_action_items_complete_by_title_and_memory_latest_notes(tmp_path: Path) 
     assert "USB-спикерфон" in done["title"]
     assert len(repo.list_action_items(status="open")) == 1
 
-    # MemorySearchTool lists latest notes chronologically for "Какие у меня заметки?"
+    # MemorySearchTool lists latest notes chronologically via data-driven sort_by='newest'
     repo.create_note("Старая заметка", "Текст 1")
     repo.create_note("Купить микрофон Shure", "Для переговорной комнаты")
     mem = MemorySearchTool(rag, repository=repo, timezone="Europe/Moscow")
-    res = mem.execute({"query": "Какие у меня заметки?"})
+    res = mem.execute({"source_filter": "notes", "sort_by": "newest"})
     assert res["ok"] is True
     assert "latest_notes" in res
     assert len(res["latest_notes"]) == 2
@@ -204,7 +198,7 @@ async def test_weather_7day_forecast_and_media_volume_status(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_agent_followup_retains_previous_tool_context(tmp_path: Path) -> None:
+async def test_agent_stable_kv_system_prompt_and_needs_reasoning_pass(tmp_path: Path) -> None:
     cfg = AppConfig(
         app=AppSection(data_dir=tmp_path),
         models=ModelsSection(
@@ -213,7 +207,62 @@ async def test_agent_followup_retains_previous_tool_context(tmp_path: Path) -> N
         ),
     )
 
+    seen_systems: list[str] = []
+    call_idx = 0
+
     def _mock_llama(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_systems.append(body["messages"][0]["content"])
+        if call_idx == 1:
+            # Turn 1: direct weather lookup -> needs_reasoning=False (1 LLM call!)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "action": "tool_call",
+                                        "tool_name": "get_weather",
+                                        "arguments": {"day": "now"},
+                                        "needs_reasoning": False,
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ]
+                },
+            )
+        if call_idx == 2:
+            # Turn 2 pass 1: clothing advice -> needs_reasoning=True (triggers 2nd LLM pass!)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "action": "tool_call",
+                                        "tool_name": "get_weather",
+                                        "arguments": {"day": "now"},
+                                        "needs_reasoning": True,
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ]
+                },
+            )
         return httpx.Response(
             200,
             json={
@@ -222,14 +271,7 @@ async def test_agent_followup_retains_previous_tool_context(tmp_path: Path) -> N
                         "finish_reason": "stop",
                         "message": {
                             "role": "assistant",
-                            "content": json.dumps(
-                                {
-                                    "action": "tool_call",
-                                    "tool_name": "get_weather",
-                                    "arguments": {"day": "tomorrow"},
-                                },
-                                ensure_ascii=False,
-                            ),
+                            "content": "Наденьте тёплую куртку и шапку, на улице минус пять.",
                         },
                     }
                 ]
@@ -271,7 +313,7 @@ async def test_agent_followup_retains_previous_tool_context(tmp_path: Path) -> N
             },
         )
 
-    db = Database(tmp_path / "followup.db")
+    db = Database(tmp_path / "kv_reasoning.db")
     db.init_schema()
     hw = MockHardware(offline=False)
     repo = StorageRepository(db)
@@ -292,15 +334,16 @@ async def test_agent_followup_retains_previous_tool_context(tmp_path: Path) -> N
     )
     await orch.tool_registry.weather_tool.set_location_by_city("Казань")
 
-    # Turn 1 handled by FastRouter -> sets _last_tool_name = "get_weather"
     r1 = await orch.agent.handle_utterance("Какая сейчас погода?")
-    assert r1.handled_by == "fast_router"
-    # Turn 2 elliptical follow-up -> MUST include "get_weather" in selected_tools!
-    r2 = await orch.agent.handle_utterance("А завтра?")
+    r2 = await orch.agent.handle_utterance("Что надеть на улицу?")
     await orch.stop_background_workers()
 
-    assert "get_weather" in r2.selected_tools
-    assert "завтра" in r2.text.lower()
+    assert r1.llm_calls == 1 and r1.used_template_reply is True
+    assert r2.llm_calls == 2 and r2.used_template_reply is False
+    assert "куртку" in r2.text.lower()
+    # System prompt MUST be byte-identical across ALL calls for llama-server KV-cache reuse!
+    assert len(seen_systems) == 3
+    assert seen_systems[0] == seen_systems[1] == seen_systems[2]
 
 
 # --- Wave 2 (P1) & Wave 3 (P2) Tests ---

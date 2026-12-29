@@ -43,7 +43,11 @@ def test_fast_router_intents() -> None:
     m_vol = router.route("Громкость 45%")
     assert m_vol is not None and m_vol.intent == "set_volume"
     assert m_vol.params["volume_percent"] == 45
-    assert m_vol.silent is True
+    assert m_vol.silent is False
+
+    m_vol_word = router.route("громкость на тридцать процентов")
+    assert m_vol_word is not None and m_vol_word.intent == "set_volume"
+    assert m_vol_word.params["volume_percent"] == 30
 
     m_offline = router.route("Включи офлайн режим")
     assert m_offline is not None and m_offline.intent == "offline_mode"

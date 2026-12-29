@@ -121,6 +121,9 @@ def test_build_structured_routing_schema_constrains_only_selected_tools() -> Non
     tool_consts = [b["properties"]["tool_name"]["const"] for b in branches[1:]]
     assert tool_consts == ["create_note", "search_memory"]
     assert all(b["additionalProperties"] is False for b in branches)
+    for b in branches[1:]:
+        assert "needs_reasoning" in b["properties"]
+        assert "needs_reasoning" in b["required"]
 
 
 def test_reply_templates_for_deterministic_and_synthesis_tools() -> None:
@@ -167,6 +170,7 @@ def _make_structured_orch(
             llm=LlmModelConfig(
                 base_url="http://127.0.0.1:8081/v1",
                 routing_mode="structured_output",
+                semantic_filter_min_tools=1,
                 semantic_tool_top_k=3,
                 semantic_tool_threshold=0.22,
                 use_template_replies=True,

@@ -23,17 +23,24 @@ def render_template_reply(
     result: dict[str, Any],
     *,
     timezone: str = "Europe/Moscow",
+    needs_reasoning: bool = False,
 ) -> tuple[str, bool] | None:
     """Return deterministic (tts_text, silent) to skip the 2nd LLM pass when safe.
 
-    Returns None when LLM synthesis is required (e.g. search_memory RAG, web_search
-    results, listing calendar events, or open-ended errors).
+    Whenever the routing LLM sets `needs_reasoning=True` (e.g. advice, decision,
+    summarization, or open-ended question over tool output), returns None so the
+    2nd LLM synthesis pass answers the user's question directly.
     """
     # Fast deterministic reply when PrivacyGate blocks an outbound call in OFFLINE_MODE
     if result.get("blocked_offline"):
         return ("Включён офлайн-режим, выход в интернет заблокирован.", False)
 
     if not result.get("ok"):
+        return None
+
+    # Universal LLM-driven switch: if the model judged the user needs reasoning/advice,
+    # never bypass the 2nd LLM pass with a rigid template!
+    if needs_reasoning:
         return None
 
     if tool_name == "create_note":
@@ -63,7 +70,6 @@ def render_template_reply(
             if cancelled == 0:
                 return ("Активных таймеров нет.", False)
             return (f"Отменил активные таймеры ({cancelled}).", False)
-        # action == "list": let LLM or template format nicely
         timers = result.get("timers") or []
         if not timers:
             return ("Активных таймеров сейчас нет.", False)
@@ -90,16 +96,12 @@ def render_template_reply(
         if action == "status":
             spoken = str(result.get("spoken_summary") or "").strip()
             return (spoken, False) if spoken else None
-        if action in {
-            "pause",
-            "resume",
-            "stop",
-            "next",
-            "previous",
-            "set_volume",
-            "volume_up",
-            "volume_down",
-        }:
+        if action in {"set_volume", "volume_up", "volume_down"}:
+            vol = result.get("volume_percent")
+            if vol is not None:
+                return (f"Громкость {int(vol)}%.", False)
+            return ("Громкость изменена.", False)
+        if action in {"pause", "resume", "stop", "next", "previous"}:
             return ("", True)
 
     if tool_name == "manage_action_items":

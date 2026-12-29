@@ -6,11 +6,14 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from storage.db import Database
+
+if TYPE_CHECKING:
+    from brain.reranker import BaseReranker
 
 E5_DEFAULT_DIM = 384
 E5_QUERY_PREFIX = "query: "
@@ -20,11 +23,54 @@ RRF_K = 60.0
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
 
 _SOURCE_FILTER_MAP: dict[str, tuple[str, ...]] = {
-    "meetings": ("meeting_summary", "meeting_segment", "calendar_event"),
+    "meetings": (
+        "meeting_summary",
+        "meeting_facts",
+        "meeting_chapter",
+        "meeting_segment",
+        "calendar_event",
+    ),
     "calendar": ("calendar_event",),
     "notes": ("note",),
     "action_items": ("action_item",),
 }
+
+_FACT_COMMITMENT_RE = re.compile(
+    r"(?:договор|обязат|подпиш|пришл[её]м|подготов|согласу|коммерческ|"
+    r"предложен|калькуляц|передад|предостав|неразглаш|nda)",
+    flags=re.IGNORECASE,
+)
+_FACT_TIMELINE_RE = re.compile(
+    r"(?:срок|дедлайн|до\s+конца|старт|выходн|недел|квартал|"
+    r"январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр|"
+    r"понедельник|вторник|среду|четверг|пятниц)",
+    flags=re.IGNORECASE,
+)
+_FACT_CONSTRAINT_METRIC_RE = re.compile(
+    r"(?:огранич|лимит|тендер|бюджет|порог|ставк|"
+    r"\d+\s*(?:%|процент|тыс|млн|руб|доллар|евро|час|мест|дн|недел|месяц|лет))",
+    flags=re.IGNORECASE,
+)
+_FACT_HYPOTHETICAL_RE = re.compile(
+    r"(?:я\s+фантазиру|просто\s+фантазиру|допустим,?\s+здесь)",
+    flags=re.IGNORECASE,
+)
+
+
+def score_factual_density(text: str) -> float:
+    """Estimate [0.0, 1.0] density of concrete deadlines, commitments, limits, and metrics."""
+    if not text:
+        return 0.0
+    score = 0.0
+    if _FACT_COMMITMENT_RE.search(text):
+        score += 0.35
+    if _FACT_TIMELINE_RE.search(text):
+        score += 0.35
+    if _FACT_CONSTRAINT_METRIC_RE.search(text):
+        score += 0.30
+    if _FACT_HYPOTHETICAL_RE.search(text):
+        score -= 0.20
+    return max(0.0, min(1.0, score))
 
 
 def l2_normalize(vector: np.ndarray) -> np.ndarray:
@@ -246,6 +292,9 @@ class HybridRagStore:
         db: Database,
         embedder: BaseEmbedder,
         embedding_dim: int = E5_DEFAULT_DIM,
+        *,
+        reranker: BaseReranker | None = None,
+        rerank_candidates_k: int = 12,
     ) -> None:
         if embedder.dim != embedding_dim:
             raise ValueError(
@@ -254,6 +303,8 @@ class HybridRagStore:
         self.db = db
         self.embedder = embedder
         self.embedding_dim = embedding_dim
+        self.reranker = reranker
+        self.rerank_candidates_k = max(4, int(rerank_candidates_k))
 
     def index_chunk(
         self,
@@ -312,10 +363,18 @@ class HybridRagStore:
         candidates_k: int = 20,
         source_filter: str = "all",
         date_from: str | None = None,
+        use_reranker: bool = True,
     ) -> list[RagSearchResult]:
-        """Execute hybrid FTS5 + sqlite-vec RRF search."""
+        """Execute hybrid FTS5 + sqlite-vec RRF search, refined by optional ONNX cross-encoder."""
         if not query.strip() or top_k <= 0:
             return []
+
+        fetch_limit = (
+            max(top_k, self.rerank_candidates_k)
+            if (self.reranker is not None and use_reranker)
+            else top_k
+        )
+        effective_candidates_k = max(candidates_k, fetch_limit)
 
         query_vec = self.embedder.embed_query(query)
         query_vec_bytes = serialize_float32(query_vec, expected_dim=self.embedding_dim)
@@ -384,11 +443,11 @@ class HybridRagStore:
             """
             params: list[Any] = [
                 query_vec_bytes,
-                candidates_k,
+                effective_candidates_k,
                 fts_query,
-                candidates_k,
+                effective_candidates_k,
                 *filter_params,
-                top_k,
+                fetch_limit,
             ]
         else:
             sql = f"""
@@ -417,12 +476,12 @@ class HybridRagStore:
             ORDER BY rrf_score DESC, c.id ASC
             LIMIT ?;
             """
-            params = [query_vec_bytes, candidates_k, *filter_params, top_k]
+            params = [query_vec_bytes, effective_candidates_k, *filter_params, fetch_limit]
 
         with self.db.connection() as conn:
             rows = conn.execute(sql, params).fetchall()
 
-        return [
+        results = [
             RagSearchResult(
                 chunk_id=int(row["id"]),
                 source_type=row["source_type"],
@@ -436,3 +495,104 @@ class HybridRagStore:
             )
             for row in rows
         ]
+        if self.reranker is not None and use_reranker and len(results) > 1:
+            return self.reranker.rerank(query, results, top_k=top_k)
+        return results[:top_k]
+
+    def search_within_source(
+        self,
+        source_id: str,
+        query: str,
+        *,
+        source_types: Sequence[str] = ("meeting_segment",),
+        top_k: int = 3,
+        fact_boost: float = 0.0,
+        use_reranker: bool = True,
+    ) -> list[RagSearchResult]:
+        """Rank chunks strictly inside one `source_id` by cosine similarity + factual boost."""
+        if not source_id or not query.strip() or top_k <= 0 or not source_types:
+            return []
+
+        placeholders = ",".join("?" for _ in source_types)
+        with self.db.connection() as conn:
+            chunk_rows = conn.execute(
+                f"""
+                SELECT id, source_type, source_id, title, content, metadata_json
+                FROM rag_chunks
+                WHERE source_id = ? AND source_type IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                [source_id, *source_types],
+            ).fetchall()
+            if not chunk_rows:
+                return []
+
+            chunk_ids = [int(r["id"]) for r in chunk_rows]
+            id_placeholders = ",".join("?" for _ in chunk_ids)
+            vec_rows = conn.execute(
+                "SELECT chunk_id, embedding FROM rag_chunks_vec "
+                f"WHERE chunk_id IN ({id_placeholders})",
+                chunk_ids,
+            ).fetchall()
+
+        vec_map: dict[int, np.ndarray] = {}
+        for vr in vec_rows:
+            blob = vr["embedding"]
+            if blob is not None:
+                vec = np.frombuffer(blob, dtype=np.float32)
+                if vec.shape[0] == self.embedding_dim:
+                    vec_map[int(vr["chunk_id"])] = vec
+
+        query_vec = self.embedder.embed_query(query)
+        q_stems = {
+            tok.lower().replace("ё", "е")[:5]
+            for tok in _TOKEN_RE.findall(query)
+            if len(tok) >= 3
+        }
+
+        scored: list[tuple[float, Any]] = []
+        for row in chunk_rows:
+            cid = int(row["id"])
+            vec = vec_map.get(cid)
+            cos_sim = float(np.dot(vec, query_vec)) if vec is not None else 0.0
+            lex_bonus = 0.0
+            if q_stems:
+                chunk_text = f"{row['title']} {row['content']}".lower().replace("ё", "е")
+                chunk_stems = {
+                    tok[:5] for tok in _TOKEN_RE.findall(chunk_text) if len(tok) >= 3
+                }
+                overlap = len(q_stems & chunk_stems) / float(len(q_stems))
+                lex_bonus = 0.08 * overlap
+            bonus = fact_boost * score_factual_density(row["content"]) if fact_boost > 0.0 else 0.0
+            # Give pre-extracted meeting_facts / meeting_chapter a small priority tie-breaker
+            type_bonus = (
+                0.03
+                if row["source_type"] == "meeting_facts"
+                else (0.02 if row["source_type"] == "meeting_chapter" else 0.0)
+            )
+            scored.append((cos_sim + lex_bonus + bonus + type_bonus, row))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        pool_k = (
+            max(top_k, self.rerank_candidates_k)
+            if (self.reranker is not None and use_reranker)
+            else top_k
+        )
+        out: list[RagSearchResult] = []
+        for rank_idx, (score, row) in enumerate(scored[:pool_k], start=1):
+            out.append(
+                RagSearchResult(
+                    chunk_id=int(row["id"]),
+                    source_type=row["source_type"],
+                    source_id=row["source_id"],
+                    title=row["title"],
+                    content=row["content"],
+                    metadata=json.loads(row["metadata_json"]),
+                    rrf_score=float(score),
+                    vec_rank=rank_idx,
+                    fts_rank=None,
+                )
+            )
+        if self.reranker is not None and use_reranker and len(out) > 1:
+            return self.reranker.rerank(query, out, top_k=top_k)
+        return out[:top_k]

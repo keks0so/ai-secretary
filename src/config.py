@@ -33,7 +33,11 @@ class AudioSection(BaseModel):
 
 
 class WakeWordModelConfig(BaseModel):
-    engine: str = "openwakeword"
+    engine: Literal["name_gate", "openwakeword", "push_to_talk"] = "openwakeword"
+    assistant_name: str = "Виктор"
+    aliases: list[str] = Field(default_factory=lambda: ["виктор", "витя", "викторыч"])
+    armed_window_sec: float = Field(default=8.0, ge=1.0, le=30.0)
+    post_tts_cooldown_sec: float = Field(default=0.8, ge=0.0, le=5.0)
     model_path: Path = Path("./models/wakeword/hey_jarvis.onnx")
     threshold: float = Field(default=0.55, ge=0.0, le=1.0)
 
@@ -62,6 +66,7 @@ class LlmModelConfig(BaseModel):
     max_tool_iterations: int = 4
     summary_chunk_tokens: int = 3000
     routing_mode: Literal["structured_output", "native_tools"] = "structured_output"
+    semantic_filter_min_tools: int = Field(default=20, ge=1, le=200)
     semantic_tool_top_k: int = Field(default=4, ge=1, le=12)
     semantic_tool_threshold: float = Field(default=0.22, ge=0.0, le=1.0)
     use_template_replies: bool = True
@@ -75,12 +80,24 @@ class EmbeddingsModelConfig(BaseModel):
     model_path: Path = Path("./models/multilingual-e5-small-int8-onnx")
 
 
+class RerankerModelConfig(BaseModel):
+    enabled: bool = True
+    engine: Literal["onnx_cross_encoder", "none"] = "onnx_cross_encoder"
+    model_path: Path = Path("./models/mmbert-reranker-small-int8-onnx")
+    max_length: int = Field(default=256, ge=128, le=2048)
+    candidates_k: int = Field(default=8, ge=4, le=40)
+    threads: int = Field(default=4, ge=1, le=16)
+
+
 class TtsModelConfig(BaseModel):
     engine: Literal["vosk", "piper", "silero"] = "piper"
     voice_path: Path = Path("./models/piper/ru_RU-dmitri-medium.onnx")
     vosk_model: str = "vosk-model-tts-ru-0.7-multi"
-    vosk_speaker_id: int = 2
+    vosk_speaker_id: int = 4
     speech_rate: float = 1.0
+    ruaccent_enabled: bool = True
+    ruaccent_model: str = "small"
+    ruaccent_workdir: Path = Path("./models/ruaccent")
 
 
 class ModelsSection(BaseModel):
@@ -89,6 +106,7 @@ class ModelsSection(BaseModel):
     diarization: DiarizationModelConfig = Field(default_factory=DiarizationModelConfig)
     llm: LlmModelConfig = Field(default_factory=LlmModelConfig)
     embeddings: EmbeddingsModelConfig = Field(default_factory=EmbeddingsModelConfig)
+    reranker: RerankerModelConfig = Field(default_factory=RerankerModelConfig)
     tts: TtsModelConfig = Field(default_factory=TtsModelConfig)
 
 

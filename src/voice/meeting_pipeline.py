@@ -651,6 +651,39 @@ def render_protocol_markdown(protocol: dict[str, Any]) -> str:
     if summary:
         lines.extend(["## Резюме", "", summary, ""])
 
+    key_facts = protocol.get("key_facts") or []
+    if key_facts:
+        cat_labels = {
+            "deadline": "Срок",
+            "commitment": "Обязательство",
+            "constraint": "Ограничение",
+            "metric": "Цифра",
+        }
+        lines.extend(["## Ключевые факты, сроки и ограничения", ""])
+        for item in key_facts:
+            if not isinstance(item, dict) or not item.get("fact"):
+                continue
+            label = cat_labels.get(str(item.get("category") or ""), "Факт")
+            status_tag = " *(ориентир)*" if item.get("status") == "tentative" else ""
+            lines.append(f"- **{label}**{status_tag}: {str(item['fact']).strip()}")
+        lines.append("")
+
+    chapters = protocol.get("chapters") or []
+    if chapters:
+        lines.extend(["## Главы встречи", ""])
+        for idx, ch in enumerate(chapters, start=1):
+            if not isinstance(ch, dict) or not ch.get("title"):
+                continue
+            ts_start = format_timestamp_ms(int(ch.get("start_ms") or 0))
+            ts_end = format_timestamp_ms(int(ch.get("end_ms") or 0))
+            lines.append(f"### {ch.get('chapter_index', idx)}. {ch['title']} ({ts_start}–{ts_end})")
+            if ch.get("summary"):
+                lines.append(str(ch["summary"]).strip())
+            ents = [str(e).strip() for e in (ch.get("entities") or []) if str(e).strip()]
+            if ents:
+                lines.append(f"- **Сущности:** {', '.join(ents)}")
+            lines.append("")
+
     topics = protocol.get("topics") or []
     if topics:
         lines.extend(["## Обсуждённые темы", ""])

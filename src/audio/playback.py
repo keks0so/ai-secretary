@@ -104,7 +104,9 @@ class AudioPlayback:
         pad = np.zeros(int(sample_rate * 0.03), dtype=np.float32)
         padded = np.concatenate([pad, arr, pad])
 
-        blocksize = 2048
+        # 512-sample chunks (~23 ms at 22 kHz) give near-instant barge-in abort while
+        # keeping OutputStream latency="high" smooth and glitch-free.
+        blocksize = 512
         with sd.OutputStream(
             samplerate=sample_rate,
             channels=1,

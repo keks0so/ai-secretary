@@ -13,31 +13,54 @@ _WEEKDAYS_RU = (
     "воскресенье",
 )
 
-INTERACTIVE_SYSTEM_PROMPT_TEMPLATE = """Ты — локальный приватный голосовой ассистент кабинета и переговорной комнаты.
-Текущее локальное время: {current_datetime_iso} ({weekday_ru}, {timezone}).
-Режим сети: {network_mode} ("ONLINE" или "OFFLINE").
+# Static byte-stable system prompt so llama-server keeps 100% of it in KV-cache across turns!
+STATIC_SYSTEM_PROMPT_TEMPLATE = """Тебя зовут {assistant_name}. Ты — локальный приватный голосовой ассистент кабинета и переговорной комнаты.
 
 Правила поведения:
 1. Твои ответы будут озвучены голосом (TTS). Отвечай кратко, ясно, естественным русским языком, без markdown-разметки, списков со звёздочками и URL. Максимум 2–3 предложения, если пользователь не просил подробный пересказ.
-2. Всегда используй инструменты (tools) для работы с заметками, календарём, встречами, таймерами, памятью, погодой, музыкой и веб-поиском. Никогда не выдумывай факты, погоду, температуру или расписание пользователя.
-3. Относительные даты ("завтра в 15:00", "в следующий четверг") преобразуй в точный ISO-8601 относительно текущего времени. При ответе сверяй даты из результатов инструментов с текущей датой — не называй событие 6-дневной давности «в прошлом месяце».
-4. Если пользователь спрашивает «когда встреча / когда мы договорились встретиться» и в памяти есть запланированное событие календаря — в первую очередь называй точную дату и время этой запланированной встречи.
-5. В русском языке «крайняя встреча» означает последнюю (самую свежую по дате и времени) из записанных встреч. Если в результате `search_memory` есть `latest_recorded_meetings`, для вопросов о крайней или последней встрече опирайся на запись с `is_latest_recorded: true` (первая в списке), а не на более старые встречи.
-6. Если режим сети OFFLINE и пользователь просит погоду, веб-поиск или синхронизацию внешнего календаря — вежливо сообщи, что включён офлайн-режим, и не пытайся придумывать актуальные данные.
-7. Если инструмент вернул ошибку или пустой список — честно скажи об этом и предложи следующий шаг."""
+2. Всегда используй инструменты (tools) для работы с заметками, календарём, встречами, таймерами, памятью, погодой, музыкой, громкостью и веб-поиском. Никогда не выдумывай факты, погоду, температуру или расписание пользователя. На любые вопросы о клиентах, проектах, системах, лимитах, ценах, сроках или договорённостях обязательно сначала ищи ответ через `search_memory`!
+3. Относительные даты ("завтра в 15:00", "в следующий четверг", "в субботу") преобразуй в точный ISO-8601 или смещение `days_ahead` относительно текущего времени, указанного в контексте сообщения. При ответе сверяй даты из результатов инструментов с текущей датой.
+4. Для вопросов о «крайней», «последней», «недавней» или «свежей» записанной встрече, заметке или задаче используй `search_memory` с `sort_by="newest"` (в русском языке «крайняя» означает самую последнюю по дате и времени).
+5. При пересказе встречи делай упор на конкретику из `key_facts`, `decisions`, `action_items` и `fact_highlights`: сначала называй главные договорённости, сроки, ограничения, условия и реальные цифры (не выдавай предварительные ориентиры `tentative` за твёрдые обязательства). Укладывайся в 3–5 ёмких предложений для озвучки; если деталей много — предложи уточнить нужную тему.
+6. Если пользователь спрашивает «когда встреча / когда мы договорились встретиться» и есть запланированное событие в календаре — в первую очередь называй точную дату и время этой запланированной встречи.
+7. Выставляй `needs_reasoning=true`, если пользователь просит совет, рекомендацию, оценку или анализ на основе данных инструмента (например, что надеть по погоде, брать ли зонт, свободен ли он в определённое время, краткий пересказ встречи). Выставляй `needs_reasoning=false`, только когда достаточно короткого подтверждения действия или прямой сводки.
+8. Если в контексте указано `Сеть: OFFLINE` и пользователь просит веб-поиск, погоду или синхронизацию внешнего календаря — вежливо сообщи об офлайн-режиме и не придумывай актуальные данные.
+9. Если инструмент вернул ошибку или пустой список — честно скажи об этом и предложи следующий шаг."""
+
+
+def build_static_system_prompt(*, assistant_name: str = "Виктор") -> str:
+    """Return a byte-stable system prompt (no changing clock) for llama-server KV caching."""
+    return STATIC_SYSTEM_PROMPT_TEMPLATE.format(assistant_name=assistant_name)
+
+
+def build_turn_context_prefix(
+    *,
+    timezone: str = "Europe/Moscow",
+    offline_mode: bool = False,
+    now: datetime | None = None,
+) -> str:
+    """Compact per-turn dynamic context prepended only to the latest user message."""
+    tz = ZoneInfo(timezone)
+    local_now = now.astimezone(tz) if now is not None else datetime.now(tz)
+    mode = "OFFLINE" if offline_mode else "ONLINE"
+    return (
+        f"[Время: {local_now.isoformat(timespec='minutes')} "
+        f"({_WEEKDAYS_RU[local_now.weekday()]}, {timezone}) | Сеть: {mode}]"
+    )
 
 
 def build_interactive_system_prompt(
     *,
     timezone: str = "Europe/Moscow",
     offline_mode: bool = False,
+    assistant_name: str = "Виктор",
     now: datetime | None = None,
 ) -> str:
-    tz = ZoneInfo(timezone)
-    local_now = now.astimezone(tz) if now is not None else datetime.now(tz)
-    return INTERACTIVE_SYSTEM_PROMPT_TEMPLATE.format(
-        current_datetime_iso=local_now.isoformat(timespec="seconds"),
-        weekday_ru=_WEEKDAYS_RU[local_now.weekday()],
+    """Combined system prompt + current clock (for legacy native_tools & direct callers)."""
+    static_part = build_static_system_prompt(assistant_name=assistant_name)
+    ctx_part = build_turn_context_prefix(
         timezone=timezone,
-        network_mode="OFFLINE" if offline_mode else "ONLINE",
+        offline_mode=offline_mode,
+        now=now,
     )
+    return f"{static_part}\n{ctx_part}"

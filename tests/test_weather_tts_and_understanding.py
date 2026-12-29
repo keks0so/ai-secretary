@@ -6,15 +6,13 @@ import httpx
 import pytest
 
 from audio.hardware import MockHardware
-from brain.fast_router import FastRouter
 from brain.rag import HybridRagStore, LocalFallbackEmbedder
-from brain.semantic_router import SemanticToolFilter
 from config import AppSection, CalDavIntegrationConfig
 from core.privacy_gate import PrivacyGate
 from storage.db import Database
 from storage.repositories import StorageRepository
 from tools.calendar_caldav import CalDavCalendarTool
-from tools.memory import MemorySearchTool, is_latest_meeting_query
+from tools.memory import MemorySearchTool
 from tools.weather import WeatherTool
 from voice.tts.normalizer import normalize_russian_for_tts
 
@@ -118,24 +116,9 @@ async def test_weather_tool_location_set_forecast_cache_and_offline(tmp_path: Pa
     await gate.aclose()
 
 
-def test_fast_router_weather_and_set_location() -> None:
-    router = FastRouter()
-    m1 = router.route("Какая сейчас погода?")
-    assert m1 is not None and m1.intent == "weather_query" and m1.params["city"] is None
-
-    m2 = router.route("Какая погода завтра в Казани?")
-    assert m2 is not None and m2.intent == "weather_query"
-    assert m2.params["day"] == "tomorrow"
-    assert m2.params["city"] == "Казани"
-
-    m3 = router.route("Мой город Санкт-Петербург")
-    assert m3 is not None and m3.intent == "set_location"
-    assert m3.params["city"] == "Санкт-Петербург"
-
-
 @pytest.mark.asyncio
 async def test_search_memory_cross_checks_scheduled_calendar_events(tmp_path: Path) -> None:
-    """Fix for screenshot #1: asking when we agreed to meet Ivan finds scheduled calendar event!"""
+    """Asking when we agreed to meet Ivan finds scheduled calendar event + accepts full ISO."""
     db = Database(tmp_path / "mem_cal.db")
     db.init_schema()
     repo = StorageRepository(db)
@@ -175,7 +158,6 @@ async def test_search_memory_cross_checks_scheduled_calendar_events(tmp_path: Pa
     assert res["scheduled_calendar_events"][0]["summary"] == "Встреча с Иваном"
     assert res["scheduled_calendar_events"][0]["start_iso"] == "2026-12-29T15:00:00+03:00"
 
-    # Also verify list_events accepts full ISO-8601 datetimes from Qwen3-4B without crashing
     cal_res = await cal.list_events(
         {
             "start_date": "2026-12-28T17:53:13+03:00",
@@ -187,15 +169,10 @@ async def test_search_memory_cross_checks_scheduled_calendar_events(tmp_path: Pa
     assert cal_res["events"][0]["summary"] == "Встреча с Иваном"
 
 
-def test_latest_meeting_query_understands_krainyaya_and_handles_failed_fallback(
+def test_memory_sort_by_newest_handles_mixed_tz_and_failed_fallback(
     tmp_path: Path,
 ) -> None:
-    """Fix for screenshot #3: 'крайняя встреча' resolves to the newest recorded meeting."""
-    assert is_latest_meeting_query("Можешь вкратце напомнить, о чем была крайняя встреча?")
-    assert is_latest_meeting_query("О чём была последняя встреча?")
-    assert is_latest_meeting_query("Итоги недавнего созвона")
-    assert not is_latest_meeting_query("Что решили по проекту Альфа?")
-
+    """Data-driven sort_by='newest' returns latest recorded meeting without regex lists."""
     db = Database(tmp_path / "latest_meeting.db")
     db.init_schema()
     repo = StorageRepository(db)
@@ -244,20 +221,13 @@ def test_latest_meeting_query_understands_krainyaya_and_handles_failed_fallback(
 
     mem_tool = MemorySearchTool(rag, repository=repo, timezone="Europe/Moscow")
 
-    # Even if LLM strips "крайняя" in `query`, `_user_utterance` catches it!
-    res = mem_tool.execute(
-        {
-            "query": "встреча",
-            "_user_utterance": "Можешь вкратце напомнить, о чем была крайняя встреча?",
-        }
-    )
+    res = mem_tool.execute({"source_filter": "meetings", "sort_by": "newest", "top_k": 2})
     assert res["ok"] is True
     assert "latest_meeting_hint" in res
     assert "test_ru_159" in res["latest_meeting_hint"]
     assert res["latest_recorded_meetings"][0]["meeting_id"] == "newest-rec"
     assert res["latest_recorded_meetings"][0]["is_latest_recorded"] is True
     assert "маржинальность" in res["latest_recorded_meetings"][0]["transcript_excerpt"]
-    # Older demo meeting chunks must be filtered out of `results` so 4B LLM stays focused
     assert all(r["source_id"] != "demo-alpha" for r in res["results"])
 
     # 3. Verify same-day mixed timezone offsets (+00:00 vs +03:00) sort by real UTC time
@@ -279,12 +249,40 @@ def test_latest_meeting_query_understands_krainyaya_and_handles_failed_fallback(
             "open_questions": [],
         },
     )
-    res2 = mem_tool.execute({"query": "о чём была крайняя встреча"})
+    res2 = mem_tool.execute({"source_filter": "meetings", "sort_by": "newest"})
     assert res2["latest_recorded_meetings"][0]["meeting_id"] == "evening-rec"
     assert "бюджет" in res2["latest_recorded_meetings"][0]["executive_summary"].lower()
 
-    # 4. SemanticToolFilter ranks `search_memory` #1 (above manage_timer despite "напомнить")
-    router = SemanticToolFilter(LocalFallbackEmbedder(), top_k=3, threshold=0.10)
-    picks = router.select_tools("Можешь вкратце напомнить, о чем была крайняя встреча?")
-    assert picks and picks[0].name == "search_memory"
+
+def test_needs_reasoning_flag_controls_template_vs_llm_synthesis() -> None:
+    from brain.reply_templates import render_template_reply
+
+    sample = {"ok": True, "spoken_summary": "В городе Минск сейчас +1°C, ветер 5 м/с."}
+
+    # needs_reasoning=False -> fast template skips 2nd LLM pass
+    assert render_template_reply("get_weather", {}, sample, needs_reasoning=False) == (
+        sample["spoken_summary"],
+        False,
+    )
+    # needs_reasoning=True -> universal LLM-driven bypass to 2nd synthesis pass for any tool
+    assert render_template_reply("get_weather", {}, sample, needs_reasoning=True) is None
+    assert (
+        render_template_reply(
+            "control_media",
+            {"action": "set_volume", "volume_percent": 30},
+            {"ok": True, "volume_percent": 30},
+            needs_reasoning=False,
+        )
+        == ("Громкость 30%.", False)
+    )
+    assert (
+        render_template_reply(
+            "control_media",
+            {"action": "status"},
+            {"ok": True, "spoken_summary": "Громкость 30%."},
+            needs_reasoning=True,
+        )
+        is None
+    )
+
 

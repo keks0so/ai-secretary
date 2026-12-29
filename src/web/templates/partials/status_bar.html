@@ -40,6 +40,10 @@
               hx-target="#status-bar" hx-swap="outerHTML">
         Push-to-Talk
       </button>
+      <button class="secondary outline" hx-post="/api/hardware/stop_speaking"
+              hx-target="#status-bar" hx-swap="outerHTML">
+        Стоп озвучка
+      </button>
     {% endif %}
   </div>
 </div>

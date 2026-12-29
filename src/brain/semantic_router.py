@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -11,184 +10,70 @@ from brain.rag import BaseEmbedder
 from brain.tool_schemas import TOOLS_SCHEMA
 
 # Prototype utterances per tool (embedded once with E5 "passage: " prefix, ~60 KB RAM total).
+# Used ONLY when registered tools exceed `semantic_filter_min_tools` (e.g. 20+ tools / MCP).
 DEFAULT_TOOL_EXAMPLES: dict[str, tuple[str, ...]] = {
     "create_note": (
         "Запиши заметку про новый проект и идею",
         "Сохрани мысль или идею в заметки",
         "Сделай личную заметку по встрече",
-        "Запиши что нужно купить микрофон и оборудование",
         "Зафиксируй идею в локальной базе",
     ),
     "search_memory": (
         "О чём мы договорились с Иваном на прошлой встрече",
-        "О чём была крайняя встреча напомни вкратце",
-        "Напомни итоги последней записанной встречи",
-        "Что обсуждали на недавнем созвоне и последней записи",
+        "О чём была крайняя или последняя записанная встреча",
         "Какие у меня заметки прочитай последнюю заметку",
-        "Найди заметку про проект и посмотри в памяти",
-        "Найди в памяти прошлые договорённости и решения",
-        "Что было на встрече по проекту Альфа",
-        "Вспомни какие задачи и протоколы мы обсуждали с клиентом",
+        "Найди в памяти прошлые договорённости протоколы и решения",
     ),
     "manage_action_items": (
         "Создай задачу подготовить отчёт до пятницы",
-        "Добавь в список дел позвонить бухгалтеру",
-        "Надо не забыть отправить документы коллеге",
+        "Добавь поручение в список дел",
         "Какие у меня сейчас открытые задачи",
         "Закрой задачу и отметь её выполненной",
-        "Кто был ответственным за эту задачу",
-        "Список текущих задач и поручений action items",
     ),
     "create_calendar_event": (
         "Поставь встречу с Иваном завтра в пятнадцать часов",
         "Запланируй созвон в календаре на следующий четверг",
-        "Забей созвон с Марией в пятницу в одиннадцать",
         "Создай событие в календаре на один час",
-        "Добавь встречу в расписание с участниками",
     ),
     "list_calendar_events": (
         "Что у меня в календаре на сегодня и завтра",
-        "Какие встречи запланированы на эту неделю",
         "Я свободен завтра в пятнадцать часов",
-        "Когда следующая или ближайшая встреча с Иваном",
-        "Напомни когда будет встреча с коллегами",
-        "Покажи моё расписание на пятницу",
-        "Список событий в календаре",
+        "Какие встречи запланированы на эту неделю",
+        "Покажи моё расписание в календаре",
     ),
     "delete_calendar_event": (
         "Удали встречу с Иваном из календаря",
         "Отмени запланированную встречу на завтра",
-        "Убери событие из моего расписания",
     ),
     "manage_meeting_recording": (
         "Начни запись переговоров и транскрибацию встречи",
-        "Включи диктофон и запиши наш разговор",
-        "Останови и заканчивай запись текущей встречи",
+        "Останови запись текущей встречи",
         "Идёт ли сейчас запись совещания статус",
     ),
     "manage_timer": (
         "Поставь таймер на десять минут",
         "Напомни вытащить пиццу из духовки через пять минут",
-        "Поставь будильник или разбуди меня в семь утра",
-        "Поставь напоминание на восемнадцать часов",
+        "Поставь будильник или напоминание на восемнадцать часов",
         "Проверь или отмени активный таймер",
     ),
     "get_weather": (
-        "Какая сегодня погода на улице",
-        "На улице сейчас холодно или брать зонт",
-        "Какая сейчас температура и будет ли дождь или снег",
-        "Прогноз погоды на завтра или в субботу в городе",
-        "Сколько градусов на улице",
+        "Какая сегодня погода на улице и сколько градусов",
+        "Что на улицу надеть чтобы было комфортно",
+        "Прогноз погоды на завтра или выходные будет ли дождь",
     ),
     "set_device_location": (
         "Я нахожусь в городе Санкт-Петербург",
-        "Я переехал в Казань или сейчас в Москве",
-        "Запомни мой текущий город проживания",
-        "Установи город устройства для прогноза погоды",
+        "Запомни мой текущий город проживания для погоды",
     ),
     "web_search": (
         "Какой сейчас курс доллара евро и сколько стоит биткоин",
         "Найди в интернете последние новости и факты",
-        "Кто выиграл последний матч чемпионата",
         "Поищи актуальную информацию онлайн",
     ),
     "control_media": (
-        "Включи джаз или спокойную музыку для работы на Spotify или Яндекс Музыке",
+        "Включи джаз на Spotify или Яндекс Музыке",
         "Поставь музыку плейлист трек исполнителя",
-        "Переключи на следующий или предыдущий трек",
-        "Сделай музыку потише или погромче измени громкость",
-        "Что сейчас играет на колонке поставь на паузу",
-    ),
-}
-
-# Precision regex cues boosted (+0.14) on top of E5 cosine similarity.
-# Uses contextual patterns (not bare ambiguous stems like "последн" or "договор")
-# so read-vs-write and local-memory-vs-web intents never hijack each other.
-_TOOL_REGEX_CUES: dict[str, tuple[re.Pattern[str], ...]] = {
-    "create_note": (
-        re.compile(
-            r"\b(?:запиши|сохрани|создай|сделай|зафиксируй)\b.*\b(?:заметк|мысл|иде|что\s+(?:нужно|надо))"
-        ),
-        re.compile(
-            r"^(?:запиши|сохрани|зафиксируй)\b(?!.*\b(?:разговор|встреч|переговор|созвон|совещан))"
-        ),
-    ),
-    "search_memory": (
-        re.compile(
-            r"\b(?:какие|покажи|прочитай|найди|поищи|есть\s+ли|список)\b.*\b(?:заметк|протокол|запис)"
-        ),
-        re.compile(
-            r"\b(?:крайн\w*|последн\w*|недавн\w*|прошл\w*)\s+"
-            r"(?:записан\w*\s+)?(?:встреч|созвон|переговор|совещан|заметк|запис|протокол)"
-        ),
-        re.compile(
-            r"\b(?:договорил\w*|вспомн\w*|памят\w*|о\s+чем\s+была|что\s+обсуждал|"
-            r"итоги\s+встреч|вкратце\s+напомн|протокол\w*)\b"
-        ),
-        re.compile(r"\bвключи\s+запись\s+(?:про|о|об)\b"),
-    ),
-    "manage_action_items": (
-        re.compile(
-            r"\b(?:задач\w*|поручен\w*|action\s*item|дедлайн\w*|список\s+дел|"
-            r"надо\s+не\s+забыть|нужно\s+не\s+забыть|не\s+забыть\s+\w+|"
-            r"отметь\s+выполнен|закрой\s+задач|кто.*ответствен\w*)\b"
-        ),
-    ),
-    "create_calendar_event": (
-        re.compile(
-            r"\b(?:постав\w*|запланир\w*|созда\w*|добав\w*|забе\w*|назнач\w*|перенес\w*)\b.*"
-            r"\b(?:встреч|созвон|событ|в\s+календар)"
-        ),
-    ),
-    "list_calendar_events": (
-        re.compile(
-            r"\b(?:в\s+календар|расписан\w*|какие\s+встреч|когда\s+(?:мы\s+)?(?:начн|законч|встрет|будет\s+встреч|следующ|ближайш)|"
-            r"ближайш\w*\s+(?:событ|встреч)|следующ\w*\s+встреч|что.*запланирован|"
-            r"я\s+свободен|свободен\s+ли|есть\s+ли.*встреч)\b"
-        ),
-    ),
-    "delete_calendar_event": (
-        re.compile(
-            r"\b(?:удали\w*|отмени\w*|убери\w*)\b.*\b(?:встреч|событ|созвон|из\s+календар)"
-        ),
-    ),
-    "manage_meeting_recording": (
-        re.compile(
-            r"\b(?:запись\s+(?:встреч|переговор|совещан)|транскрибац\w*|диктофон\w*|"
-            r"запиши\s+(?:наш\s+|этот\s+)?(?:разговор|встречу|переговоры)|"
-            r"(?:начни|начинай|останови|заверши|заканчивай)\s+запись)\b"
-        ),
-    ),
-    "manage_timer": (
-        re.compile(
-            r"\b(?:таймер\w*|будильник\w*|засек\w*|разбуд\w*|постав\w*\s+напоминан|"
-            r"напомни\s+(?:мне\s+)?(?:через|в\s+\d))\b"
-        ),
-    ),
-    "get_weather": (
-        re.compile(
-            r"\b(?:погод\w*|температур\w*|дожд\w*|снег\w*|градус\w*|на\s+улиц|"
-            r"зонт\w*|холодно|тепло\s+на\s+улиц|осадк\w*)\b"
-        ),
-    ),
-    "set_device_location": (
-        re.compile(
-            r"\b(?:мой\s+город|я\s+нахожусь\s+в|я\s+сейчас\s+в|сейчас\s+я\s+в|"
-            r"я\s+переехал\s+в|установи\s+город|запомни\s+город)\b"
-        ),
-    ),
-    "web_search": (
-        re.compile(
-            r"\b(?:курс\s+(?:доллар|евро)|сколько\s+стоит|биткоин\w*|новост\w*|"
-            r"в\s+интернет|найди\s+в\s+сети|кто\s+выиграл|чемпионат|лиг\w*\s+чемпион|погугл\w*)\b"
-        ),
-    ),
-    "control_media": (
-        re.compile(
-            r"\b(?:включи\s+музык|поставь.*музык|включи\s+джаз|spotify|яндекс\s+музык|"
-            r"трек\w*|плейлист\w*|потише|погромче|сделай\s+(?:тише|громче)|"
-            r"что\s+сейчас\s+играет|какая\s+песня|какой\s+трек)\b"
-        ),
+        "Измени громкость поставь на паузу или узнай что сейчас играет",
     ),
 }
 
@@ -200,11 +85,10 @@ class ToolCandidate:
 
 
 class SemanticToolFilter:
-    """Zero-extra-RAM semantic router reusing the already-loaded E5 embedder.
+    """Zero-extra-RAM pure semantic router reusing the already-loaded E5 embedder.
 
-    Computes cosine similarity between the incoming utterance (`query: ...`) and
-    pre-embedded tool prototypes (`passage: ...`) in < 1 ms (plus embedder call),
-    narrowing 12+ tools down to top-K candidates before calling Qwen3-4B.
+    Designed for large tool registries (> `semantic_filter_min_tools`, e.g. 20+ tools / MCP).
+    Uses pure cosine similarity without brittle keyword regex hacks.
     """
 
     def __init__(
@@ -249,7 +133,7 @@ class SemanticToolFilter:
         self._matrix = self.embedder.embed_passages(texts)
         self._row_tool_names = owners
 
-    def _score_raw_and_boosted(
+    def _score_raw(
         self,
         query: str,
         *,
@@ -279,13 +163,7 @@ class SemanticToolFilter:
             return [], 0.0
 
         raw_median = float(np.median(list(raw_best.values())))
-        boosted = dict(raw_best)
-        lowered = cleaned.lower().replace("ё", "е")
-        for tool_name, patterns in _TOOL_REGEX_CUES.items():
-            if tool_name in boosted and any(p.search(lowered) for p in patterns):
-                boosted[tool_name] = min(1.0, boosted[tool_name] + 0.14)
-
-        ranked = [ToolCandidate(name=k, score=v) for k, v in boosted.items()]
+        ranked = [ToolCandidate(name=k, score=v) for k, v in raw_best.items()]
         ranked.sort(key=lambda c: (-c.score, c.name))
         return ranked, raw_median
 
@@ -295,7 +173,7 @@ class SemanticToolFilter:
         *,
         allowed_tools: set[str] | None = None,
     ) -> list[ToolCandidate]:
-        ranked, _ = self._score_raw_and_boosted(query, allowed_tools=allowed_tools)
+        ranked, _ = self._score_raw(query, allowed_tools=allowed_tools)
         return ranked
 
     def select_tools(
@@ -308,13 +186,10 @@ class SemanticToolFilter:
     ) -> list[ToolCandidate]:
         k = self.top_k if top_k is None else max(1, int(top_k))
         min_score = self.threshold if threshold is None else float(threshold)
-        ranked, raw_median = self._score_raw_and_boosted(query, allowed_tools=allowed_tools)
+        ranked, raw_median = self._score_raw(query, allowed_tools=allowed_tools)
         if not ranked:
             return []
 
-        # Auto-calibrate for anisotropic neural embedders (e.g. multilingual-e5-small where
-        # unrelated Russian texts sit around 0.76-0.84) while preserving exact behavior
-        # for orthogonal / fallback embedders (raw_median < 0.65).
         if raw_median >= 0.65:
             effective_abs = max(min_score, 0.85) if min_score < 0.5 else min_score
             margin_gate = max(0.815, raw_median + 0.032)
@@ -338,7 +213,7 @@ def build_structured_routing_schema(
 
     Constrains llama-server output to EITHER:
     - {"action": "direct_reply", "reply": "..."}
-    - {"action": "tool_call", "tool_name": "<one of selected>", "arguments": {<strict params>}}
+    - {"action": "tool_call", "tool_name": "...", "arguments": {...}, "needs_reasoning": bool}
     """
     schema_by_name = {t["function"]["name"]: t["function"] for t in tools_registry_schemas}
     branches: list[dict[str, Any]] = [
@@ -369,8 +244,16 @@ def build_structured_routing_schema(
                     "action": {"const": "tool_call"},
                     "tool_name": {"const": name},
                     "arguments": fn_def["parameters"],
+                    "needs_reasoning": {
+                        "type": "boolean",
+                        "description": (
+                            "false — хватит короткого шаблонного подтверждения или прямой сводки; "
+                            "true — нужно осмыслить данные инструмента и дать совет, оценку "
+                            "или ответ на конкретный вопрос пользователя."
+                        ),
+                    },
                 },
-                "required": ["action", "tool_name", "arguments"],
+                "required": ["action", "tool_name", "arguments", "needs_reasoning"],
                 "additionalProperties": False,
             }
         )
@@ -387,7 +270,7 @@ def format_candidate_tools_hint(
     *,
     tools_registry_schemas: Sequence[dict[str, Any]] = TOOLS_SCHEMA,
 ) -> str:
-    """Build a compact description block of only the semantically filtered tools."""
+    """Build a compact description block of the available tools."""
     schema_by_name = {t["function"]["name"]: t["function"] for t in tools_registry_schemas}
     lines: list[str] = []
     for name in tool_names:

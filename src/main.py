@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from brain.agent import AgentReply, VoiceAgentLoop
 from brain.llm_client import LlamaServerClient
 from brain.meeting_processor import MeetingPostProcessor
 from brain.rag import HybridRagStore, create_embedder
+from brain.reranker import create_reranker
 from brain.semantic_router import SemanticToolFilter
 from config import AppConfig, load_config
 from core.events import (
@@ -32,13 +34,18 @@ from storage.db import Database
 from storage.repositories import MeetingRecord, StorageRepository
 from tools.registry import ToolRegistry
 from tools.timers import TimerManager
+from voice.barge_in import BargeInDecision, SemanticBargeInDetector
 from voice.diarization.base import BaseDiarizer
 from voice.meeting_pipeline import MeetingSessionManager
 from voice.stt.base import BaseTranscriber
 from voice.tts.base import BaseTts
 from voice.tts.piper import create_tts
 from voice.vad import BaseVad, EndpointStatus, SileroVad, SpeechEndpointDetector
-from voice.wakeword import BaseWakeWordDetector, OpenWakeWordDetector
+from voice.wakeword import (
+    BaseWakeWordDetector,
+    OpenWakeWordDetector,
+    extract_wake_name_command,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,17 +91,50 @@ class VoiceAssistantOrchestrator:
 
         self.capture = capture or AudioCapture(config.audio)
         self.playback = playback or AudioPlayback(config.audio)
+        self._custom_wakeword_injected = wakeword is not None
         self.wakeword = wakeword or OpenWakeWordDetector(
             model_path=config.models.wakeword.model_path,
             threshold=config.models.wakeword.threshold,
         )
+        self._wakeword_engine: str = config.models.wakeword.engine
+        self._assistant_name: str = config.models.wakeword.assistant_name
+        self._wakeword_aliases: list[str] = list(config.models.wakeword.aliases)
+        saved_wake = self.repo.get_setting("wakeword_settings")
+        if isinstance(saved_wake, dict) and not self._custom_wakeword_injected:
+            if saved_wake.get("engine") in {"name_gate", "openwakeword", "push_to_talk"}:
+                self._wakeword_engine = str(saved_wake["engine"])
+                self.config.models.wakeword.engine = self._wakeword_engine  # type: ignore[assignment]
+            if str(saved_wake.get("assistant_name") or "").strip():
+                self._assistant_name = str(saved_wake["assistant_name"]).strip()
+                self.config.models.wakeword.assistant_name = self._assistant_name
+            if isinstance(saved_wake.get("aliases"), list):
+                self._wakeword_aliases = [
+                    str(a).strip() for a in saved_wake["aliases"] if str(a).strip()
+                ]
+                self.config.models.wakeword.aliases = list(self._wakeword_aliases)
+
         self.vad = vad or SileroVad()
         self.endpoint_detector = SpeechEndpointDetector(
             self.vad,
             sample_rate=config.audio.sample_rate,
             frame_ms=config.audio.frame_ms,
             silence_ms=config.audio.vad_silence_ms,
+            no_speech_timeout_ms=8000,
         )
+        self._ambient_endpoint_detector = SpeechEndpointDetector(
+            self.vad,
+            sample_rate=config.audio.sample_rate,
+            frame_ms=config.audio.frame_ms,
+            speech_threshold=0.55,
+            silence_ms=config.audio.vad_silence_ms,
+            no_speech_timeout_ms=30000,
+            max_utterance_ms=15000,
+        )
+        self._armed_until: float = 0.0
+        self._ignore_mic_until: float = 0.0
+        self._pending_bare_wake_ack: bool = False
+        self._listening_entered_ts: float = 0.0
+        self.barge_in: SemanticBargeInDetector | None = None
         self.tts = tts or create_tts(config.models.tts)
         self.timer_manager = TimerManager(
             self.db,
@@ -112,10 +152,15 @@ class VoiceAssistantOrchestrator:
                 query_prefix=config.models.embeddings.query_prefix,
                 passage_prefix=config.models.embeddings.passage_prefix,
             )
+            reranker = create_reranker(config.models.reranker)
+            if reranker is not None:
+                self.model_manager.set_reranker(reranker)
             self.rag_store = HybridRagStore(
                 self.db,
                 embedder=embedder,
                 embedding_dim=config.models.embeddings.dim,
+                reranker=reranker,
+                rerank_candidates_k=config.models.reranker.candidates_k,
             )
 
         self.privacy_gate = privacy_gate or PrivacyGate(
@@ -152,6 +197,7 @@ class VoiceAssistantOrchestrator:
             top_k=config.models.llm.semantic_tool_top_k,
             threshold=config.models.llm.semantic_tool_threshold,
         )
+        self.barge_in = SemanticBargeInDetector(self.rag_store.embedder)
         self.agent = VoiceAgentLoop(
             config,
             llm_client=self.llm_client,
@@ -253,6 +299,38 @@ class VoiceAssistantOrchestrator:
                 WakeWordDetectedEvent(keyword=keyword or source, score=1.0, source=source)
             )
 
+    def set_wakeword_settings(
+        self,
+        *,
+        engine: str | None = None,
+        assistant_name: str | None = None,
+        aliases: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Update assistant wake-name / activation mode live and persist in SQLite."""
+        if engine in {"name_gate", "openwakeword", "push_to_talk"}:
+            self._wakeword_engine = engine
+            self.config.models.wakeword.engine = engine  # type: ignore[assignment]
+        if assistant_name is not None and assistant_name.strip():
+            self._assistant_name = assistant_name.strip()
+            self.config.models.wakeword.assistant_name = self._assistant_name
+            if aliases is None:
+                base_alias = self._assistant_name.lower()
+                if base_alias not in {a.lower() for a in self._wakeword_aliases}:
+                    self._wakeword_aliases = [base_alias]
+                    self.config.models.wakeword.aliases = list(self._wakeword_aliases)
+        if aliases is not None:
+            self._wakeword_aliases = [a.strip() for a in aliases if a.strip()]
+            self.config.models.wakeword.aliases = list(self._wakeword_aliases)
+        self._armed_until = 0.0
+        self._ambient_endpoint_detector.reset()
+        payload: dict[str, object] = {
+            "engine": self._wakeword_engine,
+            "assistant_name": self._assistant_name,
+            "aliases": list(self._wakeword_aliases),
+        }
+        self.repo.set_setting("wakeword_settings", payload)
+        return payload
+
     async def process_audio_frame(self, frame: AudioFrame) -> AgentReply | None:
         """Process a single incoming 16 kHz audio frame for either Meeting or Voice mode."""
         state = self.state_machine.state
@@ -270,6 +348,25 @@ class VoiceAssistantOrchestrator:
         if state in {DeviceState.IDLE, DeviceState.SPEAKING}:
             if not self.state_machine.allows_auto_wakeword():
                 return None
+
+            # Mode A: Push-to-Talk only (ignore ambient mic completely)
+            if not self._custom_wakeword_injected and self._wakeword_engine == "push_to_talk":
+                return None
+
+            # Mode B: Russian Name-Gate ("Виктор, ...") via Silero VAD + fast Parakeet STT
+            if not self._custom_wakeword_injected and self._wakeword_engine == "name_gate":
+                if state == DeviceState.SPEAKING or time.monotonic() < self._ignore_mic_until:
+                    return None
+                status, utterance = self._ambient_endpoint_detector.process_frame(frame.samples)
+                if status == EndpointStatus.SPEECH_ENDED and utterance is not None:
+                    return await self._handle_ambient_utterance(
+                        utterance, sample_rate=frame.sample_rate
+                    )
+                return None
+
+            # Mode C: Legacy OpenWakeWord ONNX (or injected test detector)
+            if time.monotonic() < self._ignore_mic_until:
+                return None
             hit = self.wakeword.process_frame(frame.samples)
             if hit is not None:
                 logger.info("Wake word detected: %s (score=%.2f)", hit.keyword, hit.score)
@@ -286,13 +383,118 @@ class VoiceAssistantOrchestrator:
 
         if state == DeviceState.LISTENING:
             status, utterance = self.endpoint_detector.process_frame(frame.samples)
+            if status == EndpointStatus.IN_SPEECH:
+                self._pending_bare_wake_ack = False
+                return None
+            if (
+                status == EndpointStatus.WAITING_FOR_SPEECH
+                and self._pending_bare_wake_ack
+                and (time.monotonic() - self._listening_entered_ts) >= 1.3
+            ):
+                # User paused silently after bare "Виктор" expecting an acknowledgement
+                self._pending_bare_wake_ack = False
+                self.endpoint_detector.reset()
+                await self._return_to_idle(reason="bare_wake_ack")
+                await self._speak("Да, слушаю?")
+                self._armed_until = (
+                    time.monotonic() + self.config.models.wakeword.armed_window_sec
+                )
+                return AgentReply(
+                    text="Да, слушаю?",
+                    handled_by="wake_name",
+                    silent=False,
+                    intent="wake_ack",
+                )
             if status == EndpointStatus.NO_SPEECH_TIMEOUT:
+                self._pending_bare_wake_ack = False
                 await self._return_to_idle(reason="listening_timeout")
                 return None
             if status == EndpointStatus.SPEECH_ENDED and utterance is not None:
+                self._pending_bare_wake_ack = False
                 return await self.process_utterance_audio(utterance, sample_rate=frame.sample_rate)
 
         return None
+
+    async def _handle_ambient_utterance(
+        self,
+        utterance: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+    ) -> AgentReply | None:
+        """Transcribe ambient speech silently and act ONLY if addressed to `assistant_name`."""
+        if len(utterance) < int(sample_rate * 0.25):
+            return None
+
+        stt = self.model_manager.get_stt()
+        transcription = await asyncio.to_thread(
+            stt.transcribe_array,
+            utterance,
+            sample_rate,
+            self.config.models.stt.language,
+        )
+        raw_text = transcription.text.strip()
+        if not raw_text:
+            return None
+
+        now = time.monotonic()
+        is_armed = now <= self._armed_until
+        match = extract_wake_name_command(
+            raw_text,
+            assistant_name=self._assistant_name,
+            aliases=self._wakeword_aliases,
+        )
+
+        if not is_armed and match is None:
+            logger.info(
+                "Ignored ambient speech (not addressed to %s): %r",
+                self._assistant_name,
+                raw_text[:80],
+            )
+            return None
+
+        if match is not None and match.is_bare_call:
+            logger.info(
+                "Wake name called (%s); entering seamless LISTENING for continuation",
+                self._assistant_name,
+            )
+            await self.event_bus.publish(
+                WakeWordDetectedEvent(
+                    keyword=self._assistant_name, score=1.0, source="name_gate"
+                )
+            )
+            # Enter LISTENING silently without speaking over a user who just paused briefly
+            self.endpoint_detector.reset()
+            await self.playback.set_ducked(True)
+            await self.state_machine.transition(DeviceState.LISTENING, reason="name_gate_bare")
+            self.hardware.set_led_state(DeviceState.LISTENING.value)
+            self._pending_bare_wake_ack = True
+            self._listening_entered_ts = time.monotonic()
+            return AgentReply(
+                text="",
+                handled_by="wake_name",
+                silent=True,
+                intent="wake_arm",
+            )
+
+        self._armed_until = 0.0
+        command_text = match.command if match is not None else raw_text
+        if match is not None:
+            logger.info(
+                "Wake name matched (%s): command=%r", self._assistant_name, command_text[:80]
+            )
+            await self.event_bus.publish(
+                WakeWordDetectedEvent(
+                    keyword=self._assistant_name, score=1.0, source="name_gate"
+                )
+            )
+
+        await self.playback.set_ducked(True)
+        await self.state_machine.transition(DeviceState.LISTENING, reason="name_gate")
+        return await self._execute_transcribed_command(
+            command_text,
+            elapsed_sec=transcription.elapsed_sec,
+            engine=transcription.engine,
+        )
 
     @contextlib.asynccontextmanager
     async def interactive_turn(self):
@@ -323,16 +525,42 @@ class VoiceAssistantOrchestrator:
             sample_rate,
             self.config.models.stt.language,
         )
+        raw_text = transcription.text.strip()
+        match = extract_wake_name_command(
+            raw_text,
+            assistant_name=self._assistant_name,
+            aliases=self._wakeword_aliases,
+        )
+        command_text = match.command if (match is not None and match.command) else raw_text
+        return await self._execute_transcribed_command(
+            command_text,
+            elapsed_sec=transcription.elapsed_sec,
+            engine=transcription.engine,
+            already_thinking=True,
+        )
+
+    async def _execute_transcribed_command(
+        self,
+        command_text: str,
+        *,
+        elapsed_sec: float,
+        engine: str,
+        already_thinking: bool = False,
+    ) -> AgentReply:
+        if not already_thinking:
+            await self.state_machine.transition(DeviceState.THINKING, reason="vad_endpoint")
+            self.hardware.set_led_state(DeviceState.THINKING.value)
+
         await self.event_bus.publish(
             TranscriptReadyEvent(
-                text=transcription.text,
-                elapsed_sec=transcription.elapsed_sec,
-                engine=transcription.engine,
+                text=command_text,
+                elapsed_sec=elapsed_sec,
+                engine=engine,
             )
         )
 
         async with self.interactive_turn():
-            reply = await self.agent.handle_utterance(transcription.text)
+            reply = await self.agent.handle_utterance(command_text)
         await self.event_bus.publish(
             AssistantResponseEvent(
                 text=reply.text,
@@ -349,18 +577,144 @@ class VoiceAssistantOrchestrator:
 
         return reply
 
+    def stop_speaking(self) -> None:
+        """Immediately stop active TTS playback (UI button or barge-in)."""
+        self.playback.stop()
+
+    async def _watch_barge_in(
+        self,
+        spoken_text: str,
+        play_task: asyncio.Task[None],
+    ) -> BargeInDecision | None:
+        """Listen concurrently during SPEAKING and abort playback on semantic stop or wake-name."""
+        if self.barge_in is None or self.hardware.is_muted():
+            return None
+
+        sr = self.config.audio.sample_rate
+        q = self.capture.subscribe()
+        chunks: list[np.ndarray] = []
+        buffered_samples = 0
+        max_window_samples = int(sr * 1.6)
+        check_interval_sec = 0.45
+        start_ts = time.monotonic()
+        last_check_ts = start_ts
+        stt = self.model_manager.get_stt()
+
+        try:
+            while not play_task.done() and not self._stop_event.is_set():
+                try:
+                    frame = await asyncio.wait_for(q.get(), timeout=0.1)
+                except TimeoutError:
+                    continue
+
+                if frame.channel != "room" or self.hardware.is_muted():
+                    continue
+                now = time.monotonic()
+                # Skip initial 0.30s to avoid pre-speech residual / speaker ramp-up
+                if (now - start_ts) < 0.30:
+                    continue
+
+                arr = np.asarray(frame.samples, dtype=np.float32).reshape(-1)
+                if len(arr) == 0:
+                    continue
+                chunks.append(arr)
+                buffered_samples += len(arr)
+                while buffered_samples > max_window_samples and len(chunks) > 1:
+                    dropped = chunks.pop(0)
+                    buffered_samples -= len(dropped)
+
+                if (now - last_check_ts) < check_interval_sec:
+                    continue
+                if buffered_samples < int(sr * 0.45):
+                    continue
+                last_check_ts = now
+
+                window = np.concatenate(chunks)[-max_window_samples:]
+                rms = float(np.sqrt(np.mean(window * window)))
+                if rms < 0.012:
+                    continue
+
+                res = await asyncio.to_thread(
+                    stt.transcribe_array,
+                    window,
+                    sr,
+                    self.config.models.stt.language,
+                )
+                heard = res.text.strip()
+                if not heard:
+                    continue
+
+                decision = self.barge_in.check_utterance(
+                    heard,
+                    spoken_text=spoken_text,
+                    assistant_name=self._assistant_name,
+                    aliases=self._wakeword_aliases,
+                )
+                if decision.should_stop:
+                    logger.info(
+                        "Voice barge-in triggered (%s, stop=%.3f non=%.3f): heard=%r residual=%r",
+                        decision.reason,
+                        decision.stop_score,
+                        decision.non_stop_score,
+                        heard,
+                        decision.residual_text,
+                    )
+                    self.playback.stop()
+                    return decision
+        finally:
+            self.capture.unsubscribe(q)
+        return None
+
     async def _speak(self, text: str) -> None:
         await self.state_machine.transition(DeviceState.SPEAKING, reason="tts_response")
         self.hardware.set_led_state(DeviceState.SPEAKING.value)
+        barge_decision: BargeInDecision | None = None
         try:
             audio = await asyncio.to_thread(self.tts.synthesize, text)
             if len(audio.samples) > 0:
-                await self.playback.play(audio.samples, audio.sample_rate)
+                play_task = asyncio.create_task(
+                    self.playback.play(audio.samples, audio.sample_rate),
+                    name="tts-playback",
+                )
+                barge_task: asyncio.Task[BargeInDecision | None] | None = None
+                if self.capture.is_running and not self.hardware.is_muted():
+                    barge_task = asyncio.create_task(
+                        self._watch_barge_in(text, play_task),
+                        name="tts-barge-in",
+                    )
+                try:
+                    await play_task
+                finally:
+                    if barge_task is not None:
+                        if not barge_task.done():
+                            barge_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            barge_decision = await barge_task
         except Exception:
             logger.exception("TTS synthesis/playback failed for text=%r", text[:120])
         finally:
+            cooldown = (
+                0.2
+                if (barge_decision is not None and barge_decision.arm_listening)
+                else self.config.models.wakeword.post_tts_cooldown_sec
+            )
+            self._ignore_mic_until = time.monotonic() + cooldown
+            self._ambient_endpoint_detector.reset()
             if self.state_machine.state == DeviceState.SPEAKING:
                 await self._return_to_idle(reason="playback_finished")
+
+        # Handle barge-in follow-up cleanly AFTER returning to IDLE
+        if barge_decision is not None and barge_decision.should_stop:
+            if barge_decision.arm_listening:
+                self._armed_until = time.monotonic() + self.config.models.wakeword.armed_window_sec
+            elif barge_decision.followup_command:
+                await self.playback.set_ducked(True)
+                await self.state_machine.transition(DeviceState.LISTENING, reason="barge_in_cmd")
+                await self._execute_transcribed_command(
+                    barge_decision.followup_command,
+                    elapsed_sec=0.0,
+                    engine="barge_in",
+                )
 
     async def _return_to_idle(self, *, reason: str) -> None:
         await self.state_machine.transition(DeviceState.IDLE, reason=reason)

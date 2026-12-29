@@ -16,7 +16,9 @@ class DeviceState(StrEnum):
 
 
 ALLOWED_TRANSITIONS: dict[DeviceState, frozenset[DeviceState]] = {
-    DeviceState.IDLE: frozenset({DeviceState.LISTENING, DeviceState.MEETING_RECORDING}),
+    DeviceState.IDLE: frozenset(
+        {DeviceState.LISTENING, DeviceState.SPEAKING, DeviceState.MEETING_RECORDING}
+    ),
     DeviceState.LISTENING: frozenset({DeviceState.THINKING, DeviceState.IDLE}),
     DeviceState.THINKING: frozenset({DeviceState.SPEAKING, DeviceState.IDLE}),
     DeviceState.SPEAKING: frozenset({DeviceState.IDLE, DeviceState.LISTENING}),

@@ -20,6 +20,7 @@ class ModelManager:
         self._wakeword: Any | None = None
         self._tts: Any | None = None
         self._embedder: Any | None = None
+        self._reranker: Any | None = None
 
     @staticmethod
     def get_rss_mb() -> float:
@@ -63,6 +64,12 @@ class ModelManager:
     def get_embedder(self) -> Any | None:
         return self._embedder
 
+    def set_reranker(self, reranker: Any) -> None:
+        self._reranker = reranker
+
+    def get_reranker(self) -> Any | None:
+        return self._reranker
+
     def release_meeting_models(self) -> float:
         """Unload meeting-only models (e.g. Sortformer) after meeting ends and run GC."""
         if self._diarizer is not None:
@@ -73,7 +80,7 @@ class ModelManager:
         return self.get_rss_mb()
 
     def unload_all(self) -> float:
-        for attr in ("_stt", "_diarizer", "_vad", "_wakeword", "_tts", "_embedder"):
+        for attr in ("_stt", "_diarizer", "_vad", "_wakeword", "_tts", "_embedder", "_reranker"):
             model = getattr(self, attr)
             if model is not None and hasattr(model, "unload"):
                 model.unload()
@@ -92,5 +99,6 @@ class ModelManager:
                 "wakeword": self._wakeword is not None,
                 "tts": self._tts is not None,
                 "embedder": self._embedder is not None,
+                "reranker": self._reranker is not None,
             },
         }

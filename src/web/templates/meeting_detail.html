@@ -46,6 +46,43 @@
   <header><strong>Протокол встречи</strong></header>
   <p>{{ meeting.summary_json.executive_summary }}</p>
 
+  {% if meeting.summary_json.key_facts %}
+    {% set cat_labels = {'deadline': 'Срок', 'commitment': 'Обязательство', 'constraint': 'Ограничение', 'metric': 'Цифра'} %}
+    <h4>Ключевые факты, сроки и ограничения</h4>
+    <ul>
+      {% for kf in meeting.summary_json.key_facts %}
+        <li {% if kf.quote %}title="Цитата: «{{ kf.quote }}»"{% endif %}>
+          <span class="badge">{{ cat_labels.get(kf.category, kf.category) }}</span>
+          {% if kf.status == 'tentative' %}<small class="muted">(ориентир)</small>{% endif %}
+          {{ kf.fact }}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if meeting.summary_json.chapters %}
+    <h4>Главы встречи</h4>
+    <ul>
+      {% for ch in meeting.summary_json.chapters %}
+        <li style="margin-bottom: 0.5rem;">
+          <button type="button" class="outline secondary"
+                  style="padding: 0.1rem 0.45rem; font-size: 0.78rem; margin-right: 0.35rem;"
+                  onclick="seekMeetingAudio({{ (ch.start_ms // 1000) }})">
+            {{ ch.start_ms | fmt_ms }}–{{ ch.end_ms | fmt_ms }}
+          </button>
+          <strong>{{ ch.title }}</strong> — {{ ch.summary }}
+          {% if ch.entities %}
+            <div>
+              {% for ent in ch.entities %}
+                <span class="badge" style="font-size: 0.72rem; opacity: 0.85;">{{ ent }}</span>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
   {% if meeting.summary_json.topics %}
     <h4>Темы</h4>
     <ul>

@@ -222,7 +222,9 @@ class MediaControlTool:
             elif info.get("state") == "playing":
                 spoken = f"Музыка сейчас воспроизводится, громкость {int(round(float(vol)))}%."
             else:
-                spoken = "Сейчас музыка не воспроизводится."
+                spoken = (
+                    f"Сейчас музыка не воспроизводится, громкость {int(round(float(vol)))}%."
+                )
             return {"ok": True, "action": "status", "player": info, "spoken_summary": spoken}
 
         return {"ok": False, "error": f"Неизвестное действие control_media: {action}"}

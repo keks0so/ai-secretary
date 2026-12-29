@@ -106,6 +106,9 @@ def create_tts(cfg: TtsModelConfig, *, allow_macos_fallback: bool = True) -> Bas
             model_name=cfg.vosk_model,
             speaker_id=cfg.vosk_speaker_id,
             speech_rate=cfg.speech_rate,
+            ruaccent_enabled=cfg.ruaccent_enabled,
+            ruaccent_model=cfg.ruaccent_model,
+            ruaccent_workdir=cfg.ruaccent_workdir,
         )
     if cfg.engine == "piper":
         if cfg.voice_path.exists() or not allow_macos_fallback or shutil.which("say") is None:

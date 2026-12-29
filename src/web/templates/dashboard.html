@@ -45,6 +45,40 @@
         <span class="badge">{{ status.tts_engine }} · спикер {{ status.tts_speaker_id }}</span>
       </div>
     </article>
+
+    <article>
+      <header><strong>Активация по имени</strong></header>
+      <form hx-post="/api/settings/wakeword" hx-target="#wake-status" hx-swap="innerHTML"
+            style="display: flex; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
+        <input type="text" name="assistant_name" value="{{ status.assistant_name }}"
+               placeholder="Имя (напр. Виктор)" style="margin-bottom: 0; flex: 1; min-width: 110px;">
+        <select name="engine" style="margin-bottom: 0; flex: 1; min-width: 150px;">
+          <option value="name_gate" {% if status.wakeword_engine == 'name_gate' %}selected{% endif %}>
+            По имени (рекомендуется)
+          </option>
+          <option value="push_to_talk" {% if status.wakeword_engine == 'push_to_talk' %}selected{% endif %}>
+            Только кнопка Push-to-Talk
+          </option>
+          <option value="openwakeword" {% if status.wakeword_engine == 'openwakeword' %}selected{% endif %}>
+            OpenWakeWord (hey_jarvis)
+          </option>
+        </select>
+        <button type="submit" class="outline" style="width: auto; margin-bottom: 0; white-space: nowrap;">
+          Применить
+        </button>
+      </form>
+      <div id="wake-status">
+        <span class="badge ok">
+          {% if status.wakeword_engine == 'name_gate' %}
+            Имя «{{ status.assistant_name }}» (игнорирует сторонние разговоры)
+          {% elif status.wakeword_engine == 'push_to_talk' %}
+            Только кнопка Push-to-Talk
+          {% else %}
+            OpenWakeWord (hey_jarvis)
+          {% endif %}
+        </span>
+      </div>
+    </article>
   </div>
 
   <article>

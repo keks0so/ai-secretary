@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -15,7 +14,11 @@ from audio.hardware import BaseHardware
 from audio.playback import AudioPlayback
 from brain.fast_router import FastRouteMatch, FastRouter, format_duration_ru
 from brain.llm_client import LlamaServerClient, LlamaServerError
-from brain.prompts import build_interactive_system_prompt
+from brain.prompts import (
+    build_interactive_system_prompt,
+    build_static_system_prompt,
+    build_turn_context_prefix,
+)
 from brain.reply_templates import render_template_reply
 from brain.semantic_router import (
     SemanticToolFilter,
@@ -30,33 +33,11 @@ logger = logging.getLogger(__name__)
 
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
 
-_FOLLOWUP_START_RE = re.compile(
-    r"^(?:а\s+|и\s+|ну\s+а\s+|еще\s+|подробнее|уточни|повтори|кто\s+там|"
-    r"что\s+там|когда\s+это|где\s+это|отмени\s+(?:ее|его|их)|удали\s+(?:ее|его|их)|"
-    r"закрой\s+(?:ее|его|их))\b",
-    re.IGNORECASE | re.UNICODE,
-)
-_FOLLOWUP_PRONOUN_RE = re.compile(
-    r"\b(?:там|это|ее|его|их|ней|нем|ту|тот|эту|этот)\b",
-    re.IGNORECASE | re.UNICODE,
-)
-
-
-def _is_followup_utterance(text: str) -> bool:
-    """Detect short elliptical follow-up turns ('А завтра?', 'Кто там был ответственным?')."""
-    norm = text.strip().lower().replace("ё", "е")
-    if not norm:
-        return False
-    if _FOLLOWUP_START_RE.search(norm):
-        return True
-    words = norm.split()
-    return len(words) <= 5 and bool(_FOLLOWUP_PRONOUN_RE.search(norm))
-
 
 @dataclass(slots=True)
 class AgentReply:
     text: str
-    handled_by: str  # "fast_router" | "llm" | "error"
+    handled_by: str  # "fast_router" | "llm" | "wake_name" | "error"
     silent: bool = False
     latency_sec: float = 0.0
     intent: str | None = None
@@ -66,12 +47,13 @@ class AgentReply:
 
 
 class VoiceAgentLoop:
-    """3-tier interactive brain:
+    """Clean LLM-first interactive brain:
 
-    1. FastRouter (regex, < 1 ms, 0 LLM calls)
-    2. SemanticToolFilter on e5-small (0 extra RAM, filters 9+ tools to top-K)
-    3. Qwen3-4B via llama-server with strict GBNF json_schema routing + template TTS
-       replies that skip the 2nd LLM pass for deterministic actions.
+    1. Minimal FastRouter (pure hardware reflexes: stop/pause/volume/timer/offline/record)
+    2. Stable KV-cached full tool schema when registered tools <= `semantic_filter_min_tools`
+       (or pure E5 SemanticToolFilter for large 20+ tool registries)
+    3. Qwen3-4B via llama-server with strict GBNF json_schema (`needs_reasoning: bool`)
+       so the LLM itself decides whether a fast template suffices or 2nd-pass reasoning is needed.
     """
 
     def __init__(
@@ -99,8 +81,6 @@ class VoiceAgentLoop:
         }
         self._history: list[dict[str, Any]] = []
         self._max_history_messages = 10
-        self._last_tool_name: str | None = None
-        self._last_user_utterance: str = ""
         self._offline_checker: Callable[[], bool] | None = None
 
     def register_tool(self, name: str, executor: ToolExecutor) -> None:
@@ -108,13 +88,18 @@ class VoiceAgentLoop:
 
     def clear_history(self) -> None:
         self._history.clear()
-        self._last_tool_name = None
-        self._last_user_utterance = ""
 
     def _is_offline_active(self) -> bool:
         if self._offline_checker is not None:
             return bool(self._offline_checker())
         return self.hardware.is_offline_mode()
+
+    def _all_registered_tool_names(self) -> list[str]:
+        return [
+            t["function"]["name"]
+            for t in TOOLS_SCHEMA
+            if t["function"]["name"] in self._tool_executors
+        ]
 
     async def handle_utterance(self, text: str) -> AgentReply:
         t0 = time.perf_counter()
@@ -122,26 +107,10 @@ class VoiceAgentLoop:
         if not cleaned:
             return AgentReply(text="", handled_by="fast_router", silent=True, latency_sec=0.0)
 
-        # Tier 1: Zero-LLM Fast Intent Router
+        # Tier 1: Deterministic hardware reflexes (0 LLM calls)
         fast_match = self.fast_router.route(cleaned)
         if fast_match is not None:
             reply_text, silent = await self._execute_fast_route(fast_match)
-            fast_tool_map = {
-                "weather_query": "get_weather",
-                "set_location": "set_device_location",
-                "timer_set": "manage_timer",
-                "timer_list": "manage_timer",
-                "timer_cancel": "manage_timer",
-                "set_volume": "control_media",
-                "adjust_volume": "control_media",
-                "media_pause": "control_media",
-                "media_resume": "control_media",
-                "meeting_start": "manage_meeting_recording",
-                "meeting_stop": "manage_meeting_recording",
-            }
-            if fast_match.intent in fast_tool_map:
-                self._last_tool_name = fast_tool_map[fast_match.intent]
-            self._last_user_utterance = cleaned
             if reply_text:
                 self._history.append({"role": "user", "content": cleaned})
                 self._history.append({"role": "assistant", "content": reply_text})
@@ -157,57 +126,43 @@ class VoiceAgentLoop:
                 used_template_reply=True,
             )
 
-        # Tier 2: Semantic Tool Filter (reuses already-loaded e5-small embedder)
-        selected_names: list[str]
-        if self.semantic_filter is not None:
-            allowed_set = set(self._tool_executors.keys())
-            is_followup = bool(self._history) and _is_followup_utterance(cleaned)
-            score_text = (
-                f"{self._last_user_utterance} {cleaned}".strip()
-                if is_followup and self._last_user_utterance
-                else cleaned
-            )
+        # Tier 2: Full stable tool set for KV-cache reuse when <= semantic_filter_min_tools,
+        # or SemanticToolFilter automatically when tool registry grows large (20+ tools).
+        all_tools = self._all_registered_tool_names()
+        use_semantic_filter = (
+            self.semantic_filter is not None
+            and len(all_tools) > self.config.models.llm.semantic_filter_min_tools
+        )
+        if use_semantic_filter:
+            assert self.semantic_filter is not None
             candidates = self.semantic_filter.select_tools(
-                score_text,
-                allowed_tools=allowed_set,
+                cleaned,
+                allowed_tools=set(all_tools),
             )
             selected_names = [c.name for c in candidates]
-            if (
-                is_followup
-                and self._last_tool_name
-                and self._last_tool_name in allowed_set
-                and self._last_tool_name not in selected_names
-            ):
-                selected_names = [self._last_tool_name, *selected_names][
-                    : self.semantic_filter.top_k
-                ]
         else:
-            selected_names = [
-                t["function"]["name"]
-                for t in TOOLS_SCHEMA
-                if t["function"]["name"] in self._tool_executors
-            ]
-
-        system_prompt = build_interactive_system_prompt(
-            timezone=self.config.app.timezone,
-            offline_mode=self._is_offline_active(),
-        )
-        base_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            *self._history[-self._max_history_messages :],
-            {"role": "user", "content": cleaned},
-        ]
+            selected_names = all_tools
 
         # Tier 3: Local Qwen3-4B (Structured Output or Native Tool Calling)
         try:
             if self.config.models.llm.routing_mode == "structured_output":
                 final_text, silent, llm_calls, used_tmpl = await self._run_structured_output_loop(
-                    base_messages,
+                    user_text=cleaned,
                     selected_tools=selected_names,
                 )
             else:
+                system_prompt = build_interactive_system_prompt(
+                    timezone=self.config.app.timezone,
+                    offline_mode=self._is_offline_active(),
+                    assistant_name=self.config.models.wakeword.assistant_name,
+                )
+                native_messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": system_prompt},
+                    *self._history[-self._max_history_messages :],
+                    {"role": "user", "content": cleaned},
+                ]
                 final_text, silent, llm_calls, used_tmpl = await self._run_native_tools_loop(
-                    base_messages,
+                    native_messages,
                     selected_tools=selected_names,
                 )
         except LlamaServerError as exc:
@@ -220,7 +175,6 @@ class VoiceAgentLoop:
                 selected_tools=selected_names,
             )
 
-        self._last_user_utterance = cleaned
         self._history.append({"role": "user", "content": cleaned})
         self._history.append({"role": "assistant", "content": final_text or "Готово."})
         if len(self._history) > self._max_history_messages:
@@ -238,13 +192,26 @@ class VoiceAgentLoop:
 
     async def _run_structured_output_loop(
         self,
-        messages: list[dict[str, Any]],
         *,
+        user_text: str,
         selected_tools: list[str],
     ) -> tuple[str, bool, int, bool]:
-        """Single-pass GBNF json_schema routing + optional template reply (skips 2nd LLM pass)."""
+        """Single-pass GBNF json_schema routing with byte-stable KV-cached system prompt."""
+        static_sys = build_static_system_prompt(
+            assistant_name=self.config.models.wakeword.assistant_name,
+        )
+        turn_ctx = build_turn_context_prefix(
+            timezone=self.config.app.timezone,
+            offline_mode=self._is_offline_active(),
+        )
+        user_with_ctx = f"{turn_ctx}\n{user_text}"
+
         if not selected_tools:
-            # Pure general-knowledge / conversational turn: 0 tool schema overhead
+            messages = [
+                {"role": "system", "content": static_sys},
+                *self._history[-self._max_history_messages :],
+                {"role": "user", "content": user_with_ctx},
+            ]
             resp = await self.llm_client.chat_completion(
                 messages,
                 tools=None,
@@ -257,16 +224,19 @@ class VoiceAgentLoop:
 
         route_schema = build_structured_routing_schema(selected_tools)
         tools_hint = format_candidate_tools_hint(selected_tools)
-        route_messages = [dict(m) for m in messages]
-        route_messages[0] = {
-            "role": "system",
-            "content": (
-                f"{messages[0]['content']}\n\n"
-                "Ответь строго JSON-объектом по заданной схеме: выбери `action=\"tool_call\"` "
-                "с одним из доступных инструментов ниже, либо `action=\"direct_reply\"`.\n"
-                f"Доступные инструменты:\n{tools_hint}"
-            ),
-        }
+        # Keep system message 100% static byte-for-byte so llama-server reuses its KV cache!
+        route_system = (
+            f"{static_sys}\n\n"
+            "Ответь строго JSON-объектом по заданной схеме: выбери `action=\"tool_call\"` "
+            "с одним из доступных инструментов ниже (и укажи `needs_reasoning`), "
+            "либо `action=\"direct_reply\"`.\n"
+            f"Доступные инструменты:\n{tools_hint}"
+        )
+        route_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": route_system},
+            *self._history[-self._max_history_messages :],
+            {"role": "user", "content": user_with_ctx},
+        ]
 
         resp = await self.llm_client.chat_completion(
             route_messages,
@@ -282,9 +252,10 @@ class VoiceAgentLoop:
         if resp.tool_calls:
             tc = resp.tool_calls[0]
             return await self._execute_and_finalize_single_tool(
-                messages,
+                route_messages,
                 tool_name=tc.name,
                 arguments=tc.arguments,
+                needs_reasoning=False,
                 llm_calls=llm_calls,
             )
 
@@ -301,10 +272,12 @@ class VoiceAgentLoop:
             tool_name = str(parsed.get("tool_name") or "")
             raw_args = parsed.get("arguments")
             args = raw_args if isinstance(raw_args, dict) else {}
+            needs_reasoning = bool(parsed.get("needs_reasoning", False))
             return await self._execute_and_finalize_single_tool(
-                messages,
+                route_messages,
                 tool_name=tool_name,
                 arguments=args,
+                needs_reasoning=needs_reasoning,
                 llm_calls=llm_calls,
             )
 
@@ -313,27 +286,14 @@ class VoiceAgentLoop:
 
     async def _execute_and_finalize_single_tool(
         self,
-        messages: list[dict[str, Any]],
+        route_messages: list[dict[str, Any]],
         *,
         tool_name: str,
         arguments: dict[str, Any],
+        needs_reasoning: bool,
         llm_calls: int,
     ) -> tuple[str, bool, int, bool]:
-        dispatch_args = dict(arguments)
-        if tool_name == "search_memory":
-            last_user = next(
-                (
-                    str(m.get("content") or "")
-                    for m in reversed(messages)
-                    if m.get("role") == "user"
-                ),
-                "",
-            )
-            if last_user:
-                dispatch_args["_user_utterance"] = last_user
-
-        tool_output = await self._dispatch_tool(tool_name, dispatch_args)
-        self._last_tool_name = tool_name
+        tool_output = await self._dispatch_tool(tool_name, arguments)
 
         if self.config.models.llm.use_template_replies:
             tmpl = render_template_reply(
@@ -341,36 +301,51 @@ class VoiceAgentLoop:
                 arguments,
                 tool_output,
                 timezone=self.config.app.timezone,
+                needs_reasoning=needs_reasoning,
             )
             if tmpl is not None:
                 text, silent = tmpl
                 return text, silent, llm_calls, True
 
-        # Tool requires natural language synthesis (search_memory, web_search, list_calendar...)
-        now_local = datetime.now(ZoneInfo(self.config.app.timezone)).isoformat(timespec="minutes")
+        # 2nd pass shares the exact same `route_messages` prefix -> full KV-cache hit!
         synth_messages = [
-            *messages,
+            *route_messages,
             {
                 "role": "assistant",
                 "content": json.dumps(
-                    {"action": "tool_call", "tool_name": tool_name, "arguments": arguments},
+                    {
+                        "action": "tool_call",
+                        "tool_name": tool_name,
+                        "arguments": arguments,
+                        "needs_reasoning": needs_reasoning,
+                    },
                     ensure_ascii=False,
                 ),
             },
             {
                 "role": "user",
                 "content": (
-                    f"Текущая дата и время: {now_local}.\n"
                     f"Результат инструмента `{tool_name}`: "
                     f"{json.dumps(tool_output, ensure_ascii=False)}\n"
                     "Опирайся СТРОГО на эти данные и точные даты (не выдумывай факты и сроки). "
-                    "Если пользователь спрашивает о «крайней» или «последней» встрече и есть "
-                    "`latest_recorded_meetings`, опирайся на запись с `is_latest_recorded: true` "
-                    "(самую свежую по дате), а не на более старые встречи. "
-                    "Если есть `latest_notes`, перечисли или перескажи эти сохранённые заметки. "
-                    "Если есть запланированная встреча в `scheduled_calendar_events`, в первую "
-                    "очередь назови её точную дату и время. Сформулируй краткий естественный "
-                    "ответ голосом на русском (1–3 предложения)."
+                    "Ответь непосредственно на вопрос пользователя (если просил совет — дай "
+                    "конкретную рекомендацию, а не просто повторяй сводку). "
+                    "Если в `results` есть прямые фрагменты расшифровки по конкретному вопросу "
+                    "пользователя — ОБЯЗАТЕЛЬНО отвечай по ним, не игнорируя `results`! "
+                    "При расхождении между кратким пересказом главы и прямой репликой спикера "
+                    "(`meeting_segment`) доверяй прямой реплике. Если в реплике спикер приводит "
+                    "цифры со словами «допустим / например / фантазирую», прямо скажи, что это "
+                    "был условный пример, а не утверждённая сумма или обязательство. "
+                    "Для общего вопроса о встрече опирайся на `key_facts`, `decisions`, "
+                    "`action_items` и `fact_highlights`: называй реальные сроки, обязательства "
+                    "сторон, ограничения/лимиты, условия и цифры (не ограничивайся общими "
+                    "фразами из `executive_summary` и не выдавай ориентиры `tentative` за "
+                    "твёрдые обязательства). "
+                    "Если есть `latest_recorded_meetings`, для вопросов о крайней/последней "
+                    "встрече опирайся на запись с `is_latest_recorded: true`. "
+                    "Если есть запланированная встреча в `scheduled_calendar_events`, назови "
+                    "её точную дату и время. Сформулируй естественный голосовой ответ на русском "
+                    "(2–5 ёмких предложений), без JSON и markdown."
                 ),
             },
         ]
@@ -442,19 +417,8 @@ class VoiceAgentLoop:
                 }
             )
             last_output: tuple[str, dict[str, Any], dict[str, Any]] | None = None
-            last_user = next(
-                (
-                    str(m.get("content") or "")
-                    for m in reversed(messages)
-                    if m.get("role") == "user"
-                ),
-                "",
-            )
             for tc in resp.tool_calls:
-                dispatch_args = dict(tc.arguments)
-                if tc.name == "search_memory" and last_user:
-                    dispatch_args["_user_utterance"] = last_user
-                tool_output = await self._dispatch_tool(tc.name, dispatch_args)
+                tool_output = await self._dispatch_tool(tc.name, tc.arguments)
                 last_output = (tc.name, tc.arguments, tool_output)
                 messages.append(
                     {
@@ -499,9 +463,22 @@ class VoiceAgentLoop:
             }
         try:
             res = executor(arguments)
-            if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
-                return await res
-            return res
+            out = (
+                await res
+                if (asyncio.iscoroutine(res) or isinstance(res, Awaitable))
+                else res
+            )
+            # Keep local AudioPlayback volume synchronized with control_media changes
+            if name == "control_media" and isinstance(out, dict) and out.get("ok"):
+                if self.playback is not None and out.get("volume_percent") is not None:
+                    self.playback.set_volume(float(out["volume_percent"]) / 100.0)
+                elif (
+                    self.playback is not None
+                    and arguments.get("action") == "status"
+                    and "local_volume_percent" not in out
+                ):
+                    out["local_volume_percent"] = int(round(self.playback.volume * 100))
+            return out
         except Exception as exc:
             logger.exception("Tool %s failed", name)
             return {"ok": False, "error": str(exc)}
@@ -536,24 +513,6 @@ class VoiceAgentLoop:
             now = datetime.now(tz)
             return f"Сейчас {now.strftime('%H:%M')}.", False
 
-        if match.intent == "set_location":
-            if "set_device_location" in self._tool_executors:
-                res = await self._dispatch_tool("set_device_location", match.params)
-                if res.get("ok") and res.get("spoken_summary"):
-                    return str(res["spoken_summary"]), False
-                return str(res.get("error") or "Не удалось сохранить город."), False
-            return "Инструмент геолокации не подключён.", False
-
-        if match.intent == "weather_query":
-            if "get_weather" in self._tool_executors:
-                res = await self._dispatch_tool("get_weather", match.params)
-                if res.get("blocked_offline"):
-                    return "Включён офлайн-режим, выход в интернет заблокирован.", False
-                if res.get("ok") and res.get("spoken_summary"):
-                    return str(res["spoken_summary"]), False
-                return str(res.get("error") or "Не удалось получить прогноз погоды."), False
-            return "Инструмент погоды не подключён.", False
-
         if match.intent == "set_volume":
             pct = int(match.params["volume_percent"])
             if self.playback is not None:
@@ -562,17 +521,21 @@ class VoiceAgentLoop:
                 await self._dispatch_tool(
                     "control_media", {"action": "set_volume", "volume_percent": pct}
                 )
-            return "", True
+            return f"Громкость {pct}%.", False
 
         if match.intent == "adjust_volume":
             delta = int(match.params.get("delta", 0))
+            new_pct = None
             if self.playback is not None:
                 new_pct = max(0, min(100, int(round(self.playback.volume * 100)) + delta))
                 self.playback.set_volume(new_pct / 100.0)
             if "control_media" in self._tool_executors:
                 media_act = "volume_down" if delta < 0 else "volume_up"
-                await self._dispatch_tool("control_media", {"action": media_act})
-            return "", True
+                res = await self._dispatch_tool("control_media", {"action": media_act})
+                if res.get("ok") and res.get("volume_percent") is not None:
+                    new_pct = int(res["volume_percent"])
+            msg = f"Громкость {new_pct}%." if new_pct is not None else "Громкость изменена."
+            return msg, False
 
         if match.intent == "media_pause":
             if "control_media" in self._tool_executors:

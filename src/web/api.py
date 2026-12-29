@@ -98,6 +98,9 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             "location_source": loc.get("source") if loc else None,
             "tts_engine": orchestrator.tts.engine_name,
             "tts_speaker_id": cur_speaker,
+            "assistant_name": orchestrator._assistant_name,
+            "wakeword_engine": orchestrator._wakeword_engine,
+            "wakeword_aliases": list(orchestrator._wakeword_aliases),
             "active_meeting_id": active.id if active else None,
             "active_meeting_title": active.title if active else None,
             "models": orchestrator.model_manager.status_summary(),
@@ -260,6 +263,8 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
             await orchestrator.stop_meeting()
         elif action == "push_to_talk":
             await orchestrator.trigger_listening(source="push_to_talk")
+        elif action == "stop_speaking":
+            orchestrator.stop_speaking()
         else:
             raise HTTPException(status_code=400, detail=f"Unknown hardware action: {action}")
 
@@ -774,8 +779,9 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
         cur_spk = getattr(orchestrator.tts, "speaker_id", 1)
         if speak_test:
             sample_text = (
-                "Привет! Проверка нового голоса. "
-                "Завтра в 15:00 запланирована встреча с Иваном."
+                f"Привет! Меня зовут {orchestrator._assistant_name}. "
+                "Все задачи выполнены, но не все встречи завершены. "
+                "Завтра в 15:00 запланирована встреча, температура минус 3°C, ветер 4 м/с."
             )
             audio = await asyncio.to_thread(orchestrator.tts.synthesize, sample_text)
             await orchestrator.playback.play(audio.samples, audio.sample_rate)
@@ -785,6 +791,32 @@ def create_app(orchestrator: VoiceAssistantOrchestrator) -> FastAPI:
                 f'<span class="badge ok">{orchestrator.tts.engine_name}: {label}</span>'
             )
         return {"ok": True, "engine": orchestrator.tts.engine_name, "speaker_id": cur_spk}
+
+    @app.post("/api/settings/wakeword")
+    async def api_set_wakeword(request: Request) -> Any:
+        payload = await _extract_payload(request)
+        engine = str(payload.get("engine") or "").strip() or None
+        assistant_name = str(payload.get("assistant_name") or "").strip() or None
+        raw_aliases = payload.get("aliases")
+        aliases: list[str] | None = None
+        if isinstance(raw_aliases, str):
+            aliases = [a.strip() for a in raw_aliases.split(",") if a.strip()]
+        elif isinstance(raw_aliases, list):
+            aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+        updated = orchestrator.set_wakeword_settings(
+            engine=engine,
+            assistant_name=assistant_name,
+            aliases=aliases,
+        )
+        if _is_htmx(request):
+            mode_labels = {
+                "name_gate": f"Имя «{updated['assistant_name']}» (VAD + STT)",
+                "push_to_talk": "Только кнопка Push-to-Talk",
+                "openwakeword": "OpenWakeWord (hey_jarvis)",
+            }
+            lbl = mode_labels.get(str(updated["engine"]), str(updated["engine"]))
+            return HTMLResponse(f'<span class="badge ok">{lbl}</span>')
+        return {"ok": True, **updated}
 
     # --- Interactive Command Tester (Web -> FastRouter / Semantic Filter / LLM) ---
 

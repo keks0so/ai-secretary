@@ -4,26 +4,22 @@ import gc
 import logging
 import re
 import warnings
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from voice.tts.accentizer import RussianAccentizer
 from voice.tts.base import BaseTts, SynthesizedAudio
 from voice.tts.normalizer import normalize_russian_for_tts
 
 logger = logging.getLogger(__name__)
 
-# Characters accepted by vosk-model-tts-ru-0.7-multi phoneme_id_map + Russian Cyrillic
-_VOSK_ALLOWED_RE = re.compile(r"[^а-яА-ЯёЁ\s.,!?;:\-()]")
+# Characters accepted by vosk-model-tts-ru-0.7-multi phoneme_id_map + '+' stress marker
+_VOSK_ALLOWED_RE = re.compile(r"[^а-яА-ЯёЁ\s.,!?;:\-()+]")
 _VOSK_STRICT_RE = re.compile(r"[^а-яА-ЯёЁ\s.,!?]")
-
-
-def sanitize_for_vosk_tts(text: str) -> str:
-    """Ensure text only contains Cyrillic letters and safe Vosk punctuation."""
-    cleaned = _VOSK_ALLOWED_RE.sub(" ", text)
-    # Remove standalone hyphens/colons not attached to words
-    cleaned = re.sub(r"(?<!\w)-+|-(?!\w)", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+# Keep '+' ONLY immediately before a Russian vowel (native vosk_tts.g2p stress notation)
+_STRAY_PLUS_RE = re.compile(r"\+(?![аеёиоуыэюяАЕЁИОУЫЭЮЯ])")
 
 # Friendly Russian labels for vosk-model-tts-ru-0.7-multi speakers (0..4)
 VOSK_RU_SPEAKERS: dict[int, str] = {
@@ -35,8 +31,17 @@ VOSK_RU_SPEAKERS: dict[int, str] = {
 }
 
 
+def sanitize_for_vosk_tts(text: str) -> str:
+    """Ensure text only contains Cyrillic letters, valid '+' vowel stresses, and safe Vosk punct."""
+    cleaned = _VOSK_ALLOWED_RE.sub(" ", text)
+    cleaned = _STRAY_PLUS_RE.sub("", cleaned)
+    # Remove standalone hyphens not attached to Cyrillic words
+    cleaned = re.sub(r"(?<!\w)-+|-(?!\w)", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 class VoskTts(BaseTts):
-    """Local offline AlphaCephei Vosk Russian ONNX TTS (native Russian stresses, no PyTorch)."""
+    """Local offline AlphaCephei Vosk Russian ONNX TTS + contextual RUAccent stresses."""
 
     engine_name = "vosk"
 
@@ -46,10 +51,19 @@ class VoskTts(BaseTts):
         *,
         speaker_id: int = 1,
         speech_rate: float = 1.0,
+        ruaccent_enabled: bool = True,
+        ruaccent_model: str = "small",
+        ruaccent_workdir: str | Path = Path("./models/ruaccent"),
+        accentizer: RussianAccentizer | None = None,
     ) -> None:
         self.model_name = model_name
         self.speaker_id = int(speaker_id)
         self.speech_rate = float(speech_rate)
+        self.accentizer = accentizer or RussianAccentizer(
+            enabled=ruaccent_enabled,
+            model_size=ruaccent_model,
+            workdir=ruaccent_workdir,
+        )
         self._model: Any = None
         self._synth: Any = None
         self._sample_rate = 22050
@@ -65,18 +79,27 @@ class VoskTts(BaseTts):
         cfg = getattr(self._model, "config", None) or {}
         self._sample_rate = int((cfg.get("audio") or {}).get("sample_rate", 22050))
         self._synth = Synth(self._model)
+        self.accentizer.load()
 
     def set_speaker(self, speaker_id: int) -> None:
         self.speaker_id = max(0, min(4, int(speaker_id)))
 
+    def prepare_text(self, text: str) -> str:
+        """Normalize numbers/dates/units, apply contextual Russian stresses, and sanitize."""
+        normalized = normalize_russian_for_tts(text)
+        if not normalized:
+            return ""
+        accented = self.accentizer.accentize(normalized)
+        return sanitize_for_vosk_tts(accented)
+
     def synthesize(self, text: str) -> SynthesizedAudio:
-        cleaned = sanitize_for_vosk_tts(normalize_russian_for_tts(text))
+        self.load()
+        cleaned = self.prepare_text(text)
         if not cleaned:
             return SynthesizedAudio(
                 samples=np.zeros(0, dtype=np.float32), sample_rate=self._sample_rate
             )
 
-        self.load()
         try:
             raw = self._synth.synth_audio(
                 cleaned,
@@ -97,6 +120,7 @@ class VoskTts(BaseTts):
                 speaker_id=self.speaker_id,
                 speech_rate=self.speech_rate,
             )
+
         arr = np.asarray(raw)
         if arr.dtype == np.int16:
             samples = arr.astype(np.float32) / 32768.0
@@ -119,4 +143,5 @@ class VoskTts(BaseTts):
     def unload(self) -> None:
         self._synth = None
         self._model = None
+        self.accentizer.unload()
         gc.collect()

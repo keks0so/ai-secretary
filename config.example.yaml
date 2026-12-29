@@ -16,13 +16,17 @@ audio:
   loopback_device: null            # На macOS: "BlackHole 2ch" для 2-канального режима
   output_device: "default"
   ducking_volume: 0.15
-  vad_silence_ms: 650
+  vad_silence_ms: 1100             # Комфортная пауза (1.1 с), чтобы не обрывать мысль в середине фразы
   meeting_chunk_target_sec: 25
   meeting_chunk_max_sec: 35
 
 models:
   wakeword:
-    engine: "openwakeword"
+    engine: "name_gate"            # "name_gate" (русское имя через VAD+STT) | "push_to_talk" | "openwakeword"
+    assistant_name: "Виктор"       # Имя обращения: «Виктор, какая сейчас погода?»
+    aliases: ["виктор", "витя", "викторыч"]
+    armed_window_sec: 8.0          # Сколько секунд ждать команду после короткого «Виктор»
+    post_tts_cooldown_sec: 0.8     # Подавление эха микрофона после озвучки
     model_path: "./models/wakeword/hey_jarvis.onnx"
     threshold: 0.55
 
@@ -48,8 +52,9 @@ models:
     max_tool_iterations: 4
     summary_chunk_tokens: 3000
     routing_mode: "structured_output"  # "structured_output" | "native_tools"
+    semantic_filter_min_tools: 20      # Пока инструментов <= 20, отдаём все в KV-кэше LLM (0 regex)
     semantic_tool_top_k: 4
-    semantic_tool_threshold: 0.85      # Калибруется под E5 ONNX (авто-подстройка для fallback)
+    semantic_tool_threshold: 0.85      # Используется, когда инструментов > semantic_filter_min_tools
     use_template_replies: true
 
   embeddings:
@@ -59,12 +64,23 @@ models:
     passage_prefix: "passage: "
     model_path: "./models/multilingual-e5-small-int8-onnx"
 
+  reranker:
+    enabled: true                  # ONNX INT8 Cross-Encoder переранжировщик для RAG (0 PyTorch)
+    engine: "onnx_cross_encoder"   # "onnx_cross_encoder" | "none"
+    model_path: "./models/mmbert-reranker-small-int8-onnx"
+    max_length: 256
+    candidates_k: 8
+    threads: 4
+
   tts:
     engine: "vosk"                 # "vosk" (живой русский ONNX) | "piper" | "silero"
     voice_path: "./models/piper/ru_RU-dmitri-medium.onnx"
     vosk_model: "vosk-model-tts-ru-0.7-multi"
-    vosk_speaker_id: 1             # 0: Ирина, 1: Наташа, 2: F03, 3: M01, 4: M02
+    vosk_speaker_id: 4             # 0: Ирина, 1: Наташа, 2: F03, 3: M01, 4: M02 (Виктор)
     speech_rate: 1.0
+    ruaccent_enabled: true         # Контекстные русские ударения и ё-фикация (ruaccent ONNX)
+    ruaccent_model: "small"
+    ruaccent_workdir: "./models/ruaccent"
 
 integrations:
   caldav:

@@ -294,10 +294,10 @@ async def test_dual_channel_meeting_recording_and_map_reduce_post_processing(
     rag_hits = rag.search("Kubernetes", top_k=5)
     assert len(rag_hits) >= 1
 
-    # Verify Map + Reduce LLM calls used constrained json_schema and enable_thinking=False
+    # Verify Map + Reduce + FactExtractor LLM calls used constrained json_schema and no-think
     schema_names = [r["response_format"]["json_schema"]["name"] for r in llm_requests]
     assert "meeting_map_block" in schema_names
-    assert schema_names[-1] == "meeting_protocol"
+    assert "meeting_protocol" in schema_names
     assert all(r["chat_template_kwargs"] == {"enable_thinking": False} for r in llm_requests)
 
 
@@ -487,5 +487,239 @@ async def test_meeting_processor_indexes_segments_even_on_llm_timeout_and_hierar
 
     assert ready.status == "ready"
     assert "meeting_reduce_batch" in seen_schemas
-    assert seen_schemas[-1] == "meeting_protocol"
+    assert "meeting_protocol" in seen_schemas
+
+
+@pytest.mark.asyncio
+async def test_key_facts_pipeline_rag_indexing_and_fact_aware_search_memory(
+    tmp_path: Path,
+) -> None:
+    """Verify key_facts survive Map-Reduce, index as meeting_facts, and boost search_memory."""
+    from storage.repositories import StorageRepository
+    from tools.memory import MemorySearchTool
+
+    db = Database(tmp_path / "facts.db")
+    db.init_schema()
+    rag = HybridRagStore(db, embedder=SimpleEmbedder())
+    repo = StorageRepository(db)
+    cfg = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        models=ModelsSection(llm=LlmModelConfig(summary_chunk_tokens=400, summary_thinking=False)),
+    )
+
+    # Older meeting with legacy summary (no key_facts) to test fallback fact_highlights
+    old_m = repo.create_meeting(
+        title="Старая встреча без key_facts",
+        started_at="2026-12-20T10:00:00+03:00",
+        audio_path=str(tmp_path / "old.wav"),
+        status="ready",
+    )
+    repo.update_meeting(
+        old_m.id,
+        summary_json={
+            "title": old_m.title,
+            "executive_summary": "Обсуждали общие вопросы по проекту.",
+            "topics": [],
+            "decisions": [],
+            "action_items": [],
+            "open_questions": [],
+        },
+        summary_md="## Резюме\n\nОбсуждали общие вопросы по проекту.",
+    )
+    rag.index_chunk(
+        source_type="meeting_segment",
+        source_id=old_m.id,
+        title=old_m.title,
+        content="Привет, как дела, давайте начинать разговор.",
+        metadata={"date": "2026-12-20", "start_ms": 0},
+    )
+    rag.index_chunk(
+        source_type="meeting_segment",
+        source_id=old_m.id,
+        title=old_m.title,
+        content=(
+            "Договорились подписать NDA до пятницы, бюджет ограничен лимитом 150 тысяч рублей, "
+            "старт в январе."
+        ),
+        metadata={"date": "2026-12-20", "start_ms": 60000},
+    )
+
+    mem_tool = MemorySearchTool(rag, repository=repo, timezone="Europe/Moscow")
+
+    # 1. Legacy meeting without key_facts -> search_memory automatically attaches fact_highlights!
+    res_legacy = mem_tool.execute({"source_filter": "meetings", "sort_by": "newest", "query": ""})
+    assert res_legacy["ok"] is True
+    brief_old = res_legacy["latest_recorded_meetings"][0]
+    assert brief_old["meeting_id"] == old_m.id
+    assert brief_old.get("fact_highlights")
+    assert any("150 тысяч" in h["excerpt"] for h in brief_old["fact_highlights"])
+
+    # 2. Newer meeting processed with full key_facts Map-Reduce
+    new_m = repo.create_meeting(
+        title="Обсуждение договора",
+        started_at="2026-12-28T17:45:00+03:00",
+        audio_path=str(tmp_path / "new.wav"),
+        status="summarizing",
+    )
+    repo.add_segment(
+        new_m.id,
+        speaker_key="Room_1",
+        channel="room",
+        start_ms=0,
+        end_ms=10000,
+        raw_text="Подпишем NDA, затем за выходные подготовим программу, старт в январе.",
+    )
+    repo.add_segment(
+        new_m.id,
+        speaker_key="Room_1",
+        channel="room",
+        start_ms=10000,
+        end_ms=20000,
+        raw_text="В рамках 1000 можно без тендера. Учётная система Профит, не 1С.",
+    )
+
+    def _facts_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        name = body["response_format"]["json_schema"]["name"]
+        if name == "meeting_map_block":
+            content = {
+                "key_facts": [
+                    {
+                        "category": "commitment",
+                        "fact": "Подписать NDA перед передачей данных и подготовкой КП",
+                        "status": "confirmed",
+                    },
+                    {
+                        "category": "deadline",
+                        "fact": "Подготовить программу за выходные, старт в январе",
+                        "status": "confirmed",
+                    },
+                ],
+                "topics": [{"topic": "Договор и сроки", "summary": "NDA, КП и старт в январе."}],
+                "decisions": ["Стартуем в январе после подписания NDA"],
+                "action_items": [
+                    {
+                        "title": "Подготовить программу обучения",
+                        "assignee": "Команда",
+                        "due_date": "2027-01-05",
+                        "priority": "high",
+                        "source_quote": "за выходные подготовим программу",
+                    }
+                ],
+                "open_questions": ["Точный состав группы"],
+            }
+        elif name == "meeting_key_facts":
+            content = {
+                "key_facts": [
+                    {
+                        "category": "metric",
+                        "fact": "Ориентир по длительности программы — около 24 часов",
+                        "status": "tentative",
+                        "quote": "ориентир около 24 часов",
+                    },
+                    {
+                        "category": "deadline",
+                        "fact": (
+                            "Программу подготовить за выходные, "
+                            "старт проекта в январе 2024 года"
+                        ),
+                        "status": "confirmed",
+                        "quote": "за выходные подготовим программу, старт в январе",
+                    },
+                    {
+                        "category": "constraint",
+                        "fact": (
+                            "Порог закупки без тендера — 1000; "
+                            "учётная система «Профит» (не 1С)"
+                        ),
+                        "status": "confirmed",
+                        "quote": "В рамках 1000 можно без тендера. Учётная система Профит, не 1С.",
+                    },
+                ]
+            }
+        else:
+            content = {
+                "title": "Запуск проекта: NDA, сроки и условия",
+                "executive_summary": (
+                    "Договорились подписать NDA до передачи первичных данных, подготовить "
+                    "программу за выходные и стартовать в январе. Закупки до 1000 возможны без "
+                    "тендера, учёт ведётся в системе Профит."
+                ),
+                "key_facts": [],
+                "topics": [
+                    {"topic": "Запуск и условия", "summary": "NDA, Профит, старт в январе."}
+                ],
+                "decisions": ["Подписать NDA и направить КП с открытой калькуляцией"],
+                "action_items": [
+                    {
+                        "title": "Подготовить программу обучения",
+                        "assignee": "Команда",
+                        "due_date": "2027-01-05",
+                        "priority": "high",
+                        "source_quote": "за выходные подготовим программу",
+                    },
+                    {
+                        "title": "Проверить учётную систему",
+                        "assignee": "Спикер 1",
+                        "due_date": "31:15",  # Malformed timestamp must be sanitized to None!
+                        "priority": "medium",
+                        "source_quote": "учётная система Профит",
+                    },
+                ],
+                "open_questions": ["Точный состав группы"],
+            }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(content, ensure_ascii=False),
+                        },
+                    }
+                ]
+            },
+        )
+
+    llm = LlamaServerClient(cfg.models.llm, transport=httpx.MockTransport(_facts_handler))
+    proc = MeetingPostProcessor(cfg, repository=repo, llm_client=llm, rag_store=rag)
+    ready_new = await proc.process_meeting(new_m.id)
+    await llm.aclose()
+
+    assert ready_new.status == "ready"
+    assert ready_new.summary_md and "Ключевые факты, сроки и ограничения" in ready_new.summary_md
+    assert "*(ориентир)*" in ready_new.summary_md
+    # Ungrounded hallucinated year '2024 года' MUST be stripped while keeping 'в январе'
+    assert "2024" not in ready_new.summary_md
+    assert "в январе" in ready_new.summary_md
+    # Malformed due_date '31:15' MUST be sanitized to None in SQLite
+    saved_items = {a.title: a for a in repo.list_action_items(meeting_id=new_m.id)}
+    assert saved_items["Подготовить программу обучения"].due_date == "2027-01-05"
+    assert saved_items["Проверить учётную систему"].due_date is None
+
+    # Verify dedicated meeting_facts chunk is searchable under source_filter='meetings'
+    facts_hits = rag.search("тендера Профит", top_k=3, source_filter="meetings")
+    assert any(h.source_type == "meeting_facts" and h.source_id == new_m.id for h in facts_hits)
+
+    # 3. General query (empty query) -> returns confirmed key_facts FIRST + action_items
+    res_general = mem_tool.execute({"source_filter": "meetings", "sort_by": "newest", "query": ""})
+    brief_gen = res_general["latest_recorded_meetings"][0]
+    assert brief_gen["meeting_id"] == new_m.id
+    assert len(brief_gen["key_facts"]) == 3
+    assert brief_gen["key_facts"][0]["status"] == "confirmed"
+    assert brief_gen["key_facts"][-1]["status"] == "tentative"
+    assert brief_gen["action_items"][0]["due_date"] == "2027-01-05"
+    assert "fact_highlights" not in brief_gen
+
+    # 4. Specific query on newest meeting -> places pinpoint `results` BEFORE meeting brief
+    res_scoped = mem_tool.execute(
+        {"source_filter": "meetings", "sort_by": "newest", "query": "учётная система Профит"}
+    )
+    keys_order = list(res_scoped.keys())
+    assert keys_order.index("results") < keys_order.index("latest_recorded_meetings")
+    assert all(r["source_id"] == new_m.id for r in res_scoped["results"])
+    assert any("Профит" in r["content"] for r in res_scoped["results"])
+
 

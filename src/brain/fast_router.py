@@ -6,6 +6,7 @@ from typing import Any
 
 # Russian number words supported for spoken durations & volume
 _RU_NUMBERS: dict[str, int] = {
+    "ноль": 0,
     "один": 1,
     "одну": 1,
     "одна": 1,
@@ -23,11 +24,16 @@ _RU_NUMBERS: dict[str, int] = {
     "двенадцать": 12,
     "пятнадцать": 15,
     "двадцать": 20,
+    "двадцать пять": 25,
     "тридцать": 30,
     "сорок": 40,
     "сорок пять": 45,
     "пятьдесят": 50,
     "шестьдесят": 60,
+    "семьдесят": 70,
+    "восемьдесят": 80,
+    "девяносто": 90,
+    "сто": 100,
 }
 
 _UNIT_MULTIPLIERS: list[tuple[re.Pattern[str], int]] = [
@@ -37,7 +43,7 @@ _UNIT_MULTIPLIERS: list[tuple[re.Pattern[str], int]] = [
 ]
 
 _DURATION_PAIR_RE = re.compile(
-    r"(?:(?P<num>\d+)|(?P<word>сорок\s+пять|[а-яё]+))\s+"
+    r"(?:(?P<num>\d+)|(?P<word>сорок\s+пять|двадцать\s+пять|[а-яё]+))\s+"
     r"(?P<unit>сек\w*|мин\w*|час\w*)",
     re.IGNORECASE,
 )
@@ -59,8 +65,15 @@ _TIME_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 _CANCEL_RE = re.compile(r"^(?:стоп|отмена|замолчи|тихо|хватит)[.!?\s]*$", re.IGNORECASE)
-_VOLUME_RE = re.compile(
+_VOLUME_NUM_RE = re.compile(
     r"\b(?:громкость|звук)\b.*?(?P<pct>\d{1,3})\s*%?",
+    re.IGNORECASE,
+)
+_RU_NUMBER_WORDS_ALT = "|".join(
+    re.escape(w) for w in sorted(_RU_NUMBERS.keys(), key=len, reverse=True)
+)
+_VOLUME_WORD_RE = re.compile(
+    rf"\b(?:громкость|звук)\b.*?\b(?P<word>{_RU_NUMBER_WORDS_ALT})\b(?:\s+процент\w*)?",
     re.IGNORECASE,
 )
 _VOLUME_DOWN_RE = re.compile(
@@ -97,23 +110,6 @@ _OFFLINE_ON_RE = re.compile(
 _OFFLINE_OFF_RE = re.compile(
     r"\b(?:выключи|отключи)\b.*\b(?:офлайн|оффлайн|offline)",
     re.IGNORECASE,
-)
-_SET_LOCATION_RE = re.compile(
-    r"(?:мой\s+город|я\s+нахожусь\s+в|установи\s+город|запомни\s+город)"
-    r"\s+(?P<city>[А-Яа-яЁёA-Za-z\- ]{2,40})",
-    re.IGNORECASE,
-)
-_WEATHER_QUICK_RE = re.compile(
-    r"\b(?:какая\s+(?:сейчас\s+|сегодня\s+|завтра\s+)?погода|прогноз\s+погоды)\b",
-    re.IGNORECASE,
-)
-_WEATHER_MULTIDAY_RE = re.compile(
-    r"\b(?:послезавтра|понедельник|вторник|сред[уе]|четверг|пятниц[уе]|суббот[уе]|воскресен\w*|выходн\w*|недел\w*)\b",
-    re.IGNORECASE,
-)
-_WEATHER_CITY_RE = re.compile(
-    r"\bв\s+(?:городе\s+)?"
-    r"(?P<city>[А-ЯЁ][а-яё]+(?:-(?:(?:на|у|в|над)-)?[А-ЯЁ][а-яё]+)*(?:\s+[А-ЯЁ][а-яё]+)?)\b"
 )
 
 
@@ -157,7 +153,6 @@ def parse_russian_duration_seconds(text: str) -> int | None:
                 matched = True
                 break
 
-    # Handle bare "на минуту" / "на час" without explicit number
     if not matched:
         if re.search(r"\bна\s+минут[уы]?\b", lowered):
             return 60
@@ -197,7 +192,11 @@ def format_duration_ru(seconds: int) -> str:
 
 
 class FastRouter:
-    """Zero-LLM deterministic regex router for < 400 ms local commands."""
+    """Zero-LLM deterministic router strictly for instant hardware reflexes.
+
+    All open-ended / semantic queries (weather, clothing advice, calendar, notes,
+    memory, web search) go directly to the KV-cached LLM instead of brittle regexes.
+    """
 
     def route(self, text: str) -> FastRouteMatch | None:
         cleaned = text.strip()
@@ -229,21 +228,6 @@ class FastRouter:
         if _TIME_QUERY_RE.search(cleaned):
             return FastRouteMatch(intent="current_time")
 
-        loc_match = _SET_LOCATION_RE.search(cleaned)
-        if loc_match:
-            city = loc_match.group("city").strip(" .,!?")
-            if city:
-                return FastRouteMatch(intent="set_location", params={"city": city})
-
-        if _WEATHER_QUICK_RE.search(cleaned) and not _WEATHER_MULTIDAY_RE.search(cleaned):
-            day = "tomorrow" if "завтра" in cleaned.lower() else "now"
-            city_match = _WEATHER_CITY_RE.search(cleaned)
-            city_val = city_match.group("city") if city_match else None
-            return FastRouteMatch(
-                intent="weather_query",
-                params={"city": city_val, "day": day},
-            )
-
         if _OFFLINE_ON_RE.search(cleaned):
             return FastRouteMatch(intent="offline_mode", params={"enabled": True})
 
@@ -256,16 +240,23 @@ class FastRouter:
         if _MEETING_STOP_RE.search(cleaned):
             return FastRouteMatch(intent="meeting_stop")
 
-        vol_match = _VOLUME_RE.search(cleaned)
+        vol_match = _VOLUME_NUM_RE.search(cleaned)
         if vol_match:
             pct = max(0, min(100, int(vol_match.group("pct"))))
-            return FastRouteMatch(intent="set_volume", params={"volume_percent": pct}, silent=True)
+            return FastRouteMatch(intent="set_volume", params={"volume_percent": pct})
+
+        vol_word_match = _VOLUME_WORD_RE.search(cleaned.lower().replace("ё", "е"))
+        if vol_word_match:
+            word_val = _RU_NUMBERS.get(re.sub(r"\s+", " ", vol_word_match.group("word").strip()))
+            if word_val is not None:
+                pct = max(0, min(100, word_val))
+                return FastRouteMatch(intent="set_volume", params={"volume_percent": pct})
 
         if _VOLUME_DOWN_RE.search(cleaned):
-            return FastRouteMatch(intent="adjust_volume", params={"delta": -15}, silent=True)
+            return FastRouteMatch(intent="adjust_volume", params={"delta": -15})
 
         if _VOLUME_UP_RE.search(cleaned):
-            return FastRouteMatch(intent="adjust_volume", params={"delta": 15}, silent=True)
+            return FastRouteMatch(intent="adjust_volume", params={"delta": 15})
 
         if _MEDIA_PAUSE_RE.search(cleaned):
             return FastRouteMatch(intent="media_pause", silent=True)

@@ -35,22 +35,39 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "search_memory",
             "description": (
-                "Поиск по локальной памяти пользователя: записанным встречам, протоколам, "
-                "заметкам и задачам. Используй всегда, когда спрашивают о крайней (последней "
-                "записанной) или прошлой встрече, списке или последней заметке, договорённостях, "
-                "людях и решениях."
+                "Поиск и просмотр локальной памяти пользователя: записанных встреч, глав, "
+                "протоколов, заметок и задач. ВСЕГДА вызывай этот инструмент на любые вопросы "
+                "о клиентах, проектах, договорённостях, условиях, системах, цифрах, заметках или "
+                "встречах (даже если слово «встреча» не произнесено явно). Для «крайней» / "
+                "«последней» / «недавней» встречи, списка заметок или последних задач передавай "
+                "sort_by='newest'. Для поиска по теме, системе, человеку или условию — "
+                "sort_by='relevance' с конкретным query."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Поисковый запрос на языке пользователя.",
+                        "description": (
+                            "Поисковый запрос на языке пользователя "
+                            "(опционально при sort_by='newest')."
+                        ),
                     },
                     "source_filter": {
                         "type": "string",
                         "enum": ["all", "meetings", "notes", "action_items"],
-                        "description": "Фильтр по типу источника. По умолчанию 'all'.",
+                        "description": (
+                            "Выбирай точно: 'meetings' для встреч/протоколов, 'notes' для заметок, "
+                            "'action_items' для задач, 'all' только для общего поиска по всей памяти."
+                        ),
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["relevance", "newest"],
+                        "description": (
+                            "'newest' — от самых свежих по дате (для «крайней/последней» "
+                            "встречи или списка заметок); 'relevance' — гибридный поиск по смыслу."
+                        ),
                     },
                     "date_from": {
                         "type": "string",
@@ -60,10 +77,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 10,
-                        "description": "Количество релевантных фрагментов (по умолчанию 5).",
+                        "description": "Количество записей/фрагментов (по умолчанию 5).",
                     },
                 },
-                "required": ["query"],
+                "required": ["source_filter", "sort_by"],
                 "additionalProperties": False,
             },
         },
@@ -329,8 +346,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "control_media",
             "description": (
-                "Управление музыкой и фоновым воспроизведением через Music Assistant "
-                "(Spotify, YouTube Music, Яндекс Музыка, локальная библиотека)."
+                "Управление музыкой, громкостью и статусом воспроизведения через Music Assistant. "
+                "Для вопросов «что сейчас играет» или «какая сейчас громкость» используй "
+                "action='status'; для изменения громкости — set_volume / volume_up / volume_down."
             ),
             "parameters": {
                 "type": "object",
@@ -373,6 +391,57 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
+KEY_FACT_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "category": {
+            "type": "string",
+            "enum": ["deadline", "commitment", "constraint", "metric"],
+            "description": (
+                "deadline — срок/дата/этап; commitment — обязательство/договорённость сторон; "
+                "constraint — ограничение/лимит/условие/система; metric — важная цифра/сумма/объём."
+            ),
+        },
+        "fact": {
+            "type": "string",
+            "description": (
+                "Конкретная лаконичная формулировка с цифрой, датой, условием или стороной."
+            ),
+        },
+        "status": {
+            "type": "string",
+            "enum": ["confirmed", "tentative"],
+            "description": (
+                "confirmed — реальный факт, договорённость или ограничение; "
+                "tentative — предварительный ориентир или оценка."
+            ),
+        },
+        "quote": {
+            "type": "string",
+            "description": "Короткая дословная цитата из расшифровки (5–15 слов).",
+        },
+    },
+    "required": ["category", "fact", "status", "quote"],
+    "additionalProperties": False,
+}
+
+KEY_FACTS_EXTRACT_SCHEMA: dict[str, Any] = {
+    "name": "meeting_key_facts",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "key_facts": {
+                "type": "array",
+                "maxItems": 8,
+                "items": KEY_FACT_ITEM_SCHEMA,
+            }
+        },
+        "required": ["key_facts"],
+        "additionalProperties": False,
+    },
+}
+
 MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
     "name": "meeting_protocol",
     "strict": True,
@@ -385,10 +454,23 @@ MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
             },
             "executive_summary": {
                 "type": "string",
-                "description": "Краткое резюме встречи в 3–5 предложениях.",
+                "description": (
+                    "Краткое резюме встречи в 3–5 предложениях с упоминанием главных "
+                    "договорённостей, сроков и условий."
+                ),
+            },
+            "key_facts": {
+                "type": "array",
+                "maxItems": 10,
+                "items": KEY_FACT_ITEM_SCHEMA,
+                "description": (
+                    "5–10 самых важных конкретных фактов встречи: сроки, обязательства сторон, "
+                    "ограничения/лимиты/условия и реальные цифры (без выдуманных примеров)."
+                ),
             },
             "topics": {
                 "type": "array",
+                "maxItems": 5,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -401,11 +483,13 @@ MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
             },
             "decisions": {
                 "type": "array",
+                "maxItems": 5,
                 "items": {"type": "string"},
                 "description": "Конкретные принятые решения.",
             },
             "action_items": {
                 "type": "array",
+                "maxItems": 5,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -415,7 +499,7 @@ MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
                         "priority": {"type": "string", "enum": ["low", "medium", "high"]},
                         "source_quote": {
                             "type": "string",
-                            "description": "Короткая цитата из расшифровки",
+                            "description": "Короткая цитата из расшифровки (до 12 слов)",
                         },
                     },
                     "required": ["title", "assignee", "due_date", "priority", "source_quote"],
@@ -424,6 +508,7 @@ MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
             },
             "open_questions": {
                 "type": "array",
+                "maxItems": 4,
                 "items": {"type": "string"},
                 "description": "Нерешённые вопросы, требующие уточнения.",
             },
@@ -431,6 +516,7 @@ MEETING_PROTOCOL_SCHEMA: dict[str, Any] = {
         "required": [
             "title",
             "executive_summary",
+            "key_facts",
             "topics",
             "decisions",
             "action_items",
