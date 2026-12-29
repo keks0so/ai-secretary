@@ -56,6 +56,10 @@ models:
     semantic_tool_top_k: 4
     semantic_tool_threshold: 0.85      # Используется, когда инструментов > semantic_filter_min_tools
     use_template_replies: true
+    # Dual-Scale LoRA (опционально): 0.0 на роутинге инструментов, 0.75 на синтезе встреч
+    # lora_path: "./models/lora/qwen3-4b-meeting-facts-lora-v2.gguf"
+    lora_routing_scale: 0.0
+    lora_synthesis_scale: 0.75
 
   embeddings:
     engine: "e5-small"             # "e5-small" (384d, 8GB профиль)

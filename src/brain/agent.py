@@ -245,6 +245,7 @@ class VoiceAgentLoop:
             temperature=0.1,
             max_tokens=512,
             response_format={"type": "json_schema", "json_schema": route_schema},
+            lora_scale=self.config.models.llm.lora_routing_scale,
         )
         llm_calls = 1
 
@@ -349,12 +350,18 @@ class VoiceAgentLoop:
                 ),
             },
         ]
+        synth_lora_scale = (
+            self.config.models.llm.lora_synthesis_scale
+            if tool_name == "search_memory"
+            else self.config.models.llm.lora_routing_scale
+        )
         final_resp = await self.llm_client.chat_completion(
             synth_messages,
             tools=None,
             enable_thinking=self.config.models.llm.interactive_thinking,
             temperature=0.2,
             max_tokens=512,
+            lora_scale=synth_lora_scale,
         )
         text = final_resp.content or "Готово."
         return text, not bool(text), llm_calls + 1, False

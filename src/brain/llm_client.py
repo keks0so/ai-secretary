@@ -43,6 +43,11 @@ class LlamaServerClient:
     ) -> None:
         self.config = config
         self.base_url = config.base_url.rstrip("/")
+        self._root_url = (
+            self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
+        )
+        self._active_lora_scale: float | None = None
+        self._lora_supported: bool | None = None
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout_sec, connect=5.0),
@@ -54,11 +59,36 @@ class LlamaServerClient:
 
     async def health(self) -> bool:
         """Check whether local llama-server responds cleanly."""
-        root_url = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
         try:
-            resp = await self._client.get(f"{root_url}/health")
+            resp = await self._client.get(f"{self._root_url}/health")
             return resp.status_code == 200
         except httpx.HTTPError:
+            return False
+
+    async def set_lora_scale(self, scale: float) -> bool:
+        """Hot-toggle LoRA adapter scale on llama-server (`POST /lora-adapters`, <2 ms).
+
+        Gracefully degrades to a silent no-op if llama-server was started without `--lora`.
+        """
+        target = float(scale)
+        if self._lora_supported is False:
+            return False
+        if self._active_lora_scale is not None and abs(self._active_lora_scale - target) < 1e-4:
+            return True
+        try:
+            resp = await self._client.post(
+                f"{self._root_url}/lora-adapters",
+                json=[{"id": 0, "scale": target}],
+                timeout=httpx.Timeout(5.0, connect=2.0),
+            )
+            if resp.status_code == 200:
+                self._lora_supported = True
+                self._active_lora_scale = target
+                return True
+            self._lora_supported = False
+            return False
+        except httpx.HTTPError:
+            self._lora_supported = False
             return False
 
     async def chat_completion(
@@ -71,7 +101,10 @@ class LlamaServerClient:
         max_tokens: int = 512,
         response_format: dict[str, Any] | None = None,
         timeout_sec: float | None = None,
+        lora_scale: float | None = None,
     ) -> LlmResponse:
+        if lora_scale is not None and self.config.lora_path is not None:
+            await self.set_lora_scale(lora_scale)
         thinking = (
             self.config.interactive_thinking if enable_thinking is None else enable_thinking
         )

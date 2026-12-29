@@ -70,6 +70,9 @@ class LlmModelConfig(BaseModel):
     semantic_tool_top_k: int = Field(default=4, ge=1, le=12)
     semantic_tool_threshold: float = Field(default=0.22, ge=0.0, le=1.0)
     use_template_replies: bool = True
+    lora_path: Path | None = None
+    lora_routing_scale: float = Field(default=0.0, ge=0.0, le=2.0)
+    lora_synthesis_scale: float = Field(default=0.75, ge=0.0, le=2.0)
 
 
 class EmbeddingsModelConfig(BaseModel):

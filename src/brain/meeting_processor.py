@@ -561,6 +561,7 @@ class MeetingPostProcessor:
             max_tokens=max_tokens,
             response_format={"type": "json_schema", "json_schema": schema},
             timeout_sec=SUMMARY_LLM_TIMEOUT_SEC,
+            lora_scale=self.config.models.llm.lora_synthesis_scale,
         )
         try:
             return json.loads(resp.content)

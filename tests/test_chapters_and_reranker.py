@@ -284,3 +284,88 @@ async def test_denoised_chapter_cards_and_contextual_rag_headers(tmp_path: Path)
         "старт в январе",
     )
 
+
+@pytest.mark.asyncio
+async def test_dual_scale_lora_toggles_between_routing_and_meeting_synthesis(
+    tmp_path: Path,
+) -> None:
+    from audio.hardware import MockHardware
+    from brain.agent import VoiceAgentLoop
+    from tools.timers import TimerManager
+
+    cfg = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        models=ModelsSection(
+            llm=LlmModelConfig(
+                lora_path=tmp_path / "adapter.gguf",
+                lora_routing_scale=0.0,
+                lora_synthesis_scale=0.75,
+                use_structured_router=True,
+                use_template_replies=False,
+            )
+        ),
+    )
+
+    recorded_scales: list[float] = []
+    chat_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        if request.url.path == "/lora-adapters":
+            body = json.loads(request.content.decode("utf-8"))
+            recorded_scales.append(float(body[0]["scale"]))
+            return httpx.Response(200, json={"ok": True})
+        chat_calls += 1
+        if chat_calls == 1:
+            content = json.dumps(
+                {
+                    "action": "tool_call",
+                    "tool_name": "search_memory",
+                    "arguments": {"query": "учётная система", "source_filter": "meetings"},
+                    "needs_reasoning": True,
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = "Клиент работает на системе Профит, а не на 1С."
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": content},
+                    }
+                ]
+            },
+        )
+
+    db = Database(tmp_path / "lora.db")
+    db.init_schema()
+    llm = LlamaServerClient(cfg.models.llm, transport=httpx.MockTransport(_handler))
+    agent = VoiceAgentLoop(
+        cfg,
+        llm_client=llm,
+        timer_manager=TimerManager(db),
+        hardware=MockHardware(),
+        tool_executors={
+            "search_memory": lambda args: {
+                "ok": True,
+                "query": args.get("query", ""),
+                "count": 1,
+                "results": [
+                    {
+                        "source_type": "meeting_segment",
+                        "content": "Работаем на системе Профит, не 1С.",
+                    }
+                ],
+            }
+        },
+    )
+    res = await agent.handle_utterance("На какой системе работает клиент?")
+    await llm.aclose()
+
+    assert "Профит" in res.text
+    # Pass 1 (routing) MUST force Base 0.0; Pass 2 (search_memory synthesis) MUST switch to 0.75!
+    assert recorded_scales == [0.0, 0.75]
+
