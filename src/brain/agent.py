@@ -309,6 +309,7 @@ class VoiceAgentLoop:
                 return text, silent, llm_calls, True
 
         # 2nd pass shares the exact same `route_messages` prefix -> full KV-cache hit!
+        formatted_output = self._format_tool_output_for_synthesis(tool_name, tool_output)
         synth_messages = [
             *route_messages,
             {
@@ -326,27 +327,25 @@ class VoiceAgentLoop:
             {
                 "role": "user",
                 "content": (
-                    f"Результат инструмента `{tool_name}`: "
-                    f"{json.dumps(tool_output, ensure_ascii=False)}\n"
+                    f"Результат инструмента `{tool_name}`:\n{formatted_output}\n\n"
                     "Опирайся СТРОГО на эти данные и точные даты (не выдумывай факты и сроки). "
                     "Ответь непосредственно на вопрос пользователя (если просил совет — дай "
                     "конкретную рекомендацию, а не просто повторяй сводку). "
-                    "Если в `results` есть прямые фрагменты расшифровки по конкретному вопросу "
-                    "пользователя — ОБЯЗАТЕЛЬНО отвечай по ним, не игнорируя `results`! "
+                    "Если ниже есть прямые фрагменты расшифровки по конкретному вопросу "
+                    "пользователя — ОБЯЗАТЕЛЬНО отвечай по ним! "
                     "При расхождении между кратким пересказом главы и прямой репликой спикера "
-                    "(`meeting_segment`) доверяй прямой реплике. Если в реплике спикер приводит "
-                    "цифры со словами «допустим / например / фантазирую», прямо скажи, что это "
-                    "был условный пример, а не утверждённая сумма или обязательство. "
-                    "Для общего вопроса о встрече опирайся на `key_facts`, `decisions`, "
-                    "`action_items` и `fact_highlights`: называй реальные сроки, обязательства "
-                    "сторон, ограничения/лимиты, условия и цифры (не ограничивайся общими "
-                    "фразами из `executive_summary` и не выдавай ориентиры `tentative` за "
-                    "твёрдые обязательства). "
-                    "Если есть `latest_recorded_meetings`, для вопросов о крайней/последней "
-                    "встрече опирайся на запись с `is_latest_recorded: true`. "
-                    "Если есть запланированная встреча в `scheduled_calendar_events`, назови "
-                    "её точную дату и время. Сформулируй естественный голосовой ответ на русском "
-                    "(2–5 ёмких предложений), без JSON и markdown."
+                    "доверяй прямой реплике. Если в реплике спикер приводит цифры со словами "
+                    "«допустим / например / фантазирую», прямо скажи, что это был условный "
+                    "пример, а не утверждённая сумма или обязательство. "
+                    "Если в найденных данных НЕТ прямого подтверждения события, поездки, цены "
+                    "или факта из вопроса пользователя — НЕ подтверждай предположение из вопроса "
+                    "и честно скажи, что в записях об этом не говорилось. "
+                    "Для общего вопроса о встрече опирайся на ключевые факты, решения и задачи: "
+                    "называй реальные сроки, обязательства сторон, ограничения/лимиты, условия "
+                    "и цифры (не выдавай ориентиры `tentative` за твёрдые обязательства). "
+                    "Если есть запланированная встреча в календаре, назови её точную дату и время. "
+                    "Сформулируй естественный голосовой ответ на русском (2–5 ёмких предложений), "
+                    "без JSON и markdown."
                 ),
             },
         ]
@@ -365,6 +364,103 @@ class VoiceAgentLoop:
         )
         text = final_resp.content or "Готово."
         return text, not bool(text), llm_calls + 1, False
+
+    @staticmethod
+    def _format_tool_output_for_synthesis(tool_name: str, tool_output: dict[str, Any]) -> str:
+        """Render search_memory as compact plain text (no UUIDs/JSON escaping) to halve tokens."""
+        if (
+            tool_name != "search_memory"
+            or not isinstance(tool_output, dict)
+            or not tool_output.get("ok")
+        ):
+            return json.dumps(tool_output, ensure_ascii=False)
+
+        lines: list[str] = []
+        if tool_output.get("low_confidence"):
+            lines.append(
+                "ВНИМАНИЕ: совпадения в памяти слабые. Если прямого ответа на вопрос "
+                "пользователя в фрагментах ниже нет — честно скажи, что в записях этого не было."
+            )
+
+        type_labels = {
+            "meeting_segment": "прямая реплика",
+            "meeting_chapter": "пересказ главы",
+            "meeting_facts": "ключевые факты",
+            "meeting_summary": "протокол",
+            "note": "заметка",
+            "action_item": "задача",
+            "calendar_event": "календарь",
+        }
+
+        results = tool_output.get("results") or []
+        if results:
+            lines.append("Найденные фрагменты:")
+            for idx, r in enumerate(results, start=1):
+                st = str(r.get("source_type") or "")
+                label = type_labels.get(st, st)
+                meta = r.get("metadata") if isinstance(r.get("metadata"), dict) else {}
+                date_str = str(meta.get("date") or "").strip()
+                header = f"[{idx}] ({label}" + (f", {date_str}" if date_str else "") + ")"
+                content = str(r.get("content") or "").strip()
+                lines.append(f"{header}\n{content}")
+
+        meetings = tool_output.get("latest_recorded_meetings") or []
+        if meetings:
+            for m in meetings:
+                tag = (
+                    "Последняя записанная встреча"
+                    if m.get("is_latest_recorded")
+                    else f"Предыдущая встреча #{m.get('rank')}"
+                )
+                dur = f", {m['duration_minutes']} мин." if m.get("duration_minutes") else ""
+                lines.append(f"{tag}: «{m.get('title', '')}» ({m.get('started_at', '')}{dur})")
+                if m.get("key_facts"):
+                    lines.append("Ключевые факты:")
+                    for f in m["key_facts"]:
+                        st = f.get("status", "confirmed")
+                        lines.append(f"- [{st}] {f.get('fact', '')}")
+                if m.get("executive_summary"):
+                    lines.append(f"Резюме: {m['executive_summary']}")
+                if m.get("decisions"):
+                    lines.append("Решения: " + "; ".join(str(d) for d in m["decisions"]))
+                if m.get("action_items"):
+                    ais = []
+                    for ai in m["action_items"]:
+                        due = f" (до {ai['due_date']})" if ai.get("due_date") else ""
+                        who = f" [{ai['assignee']}]" if ai.get("assignee") else ""
+                        ais.append(f"{ai.get('title', '')}{who}{due}")
+                    lines.append("Задачи: " + "; ".join(ais))
+                if m.get("fact_highlights"):
+                    lines.append("Выдержки с конкретикой:")
+                    for fh in m["fact_highlights"]:
+                        lines.append(f"- {fh.get('excerpt', '')}")
+                if m.get("transcript_excerpt"):
+                    lines.append(f"Фрагмент расшифровки:\n{m['transcript_excerpt']}")
+                if m.get("summary_md"):
+                    lines.append(f"Сводка:\n{m['summary_md']}")
+
+        if tool_output.get("latest_notes"):
+            lines.append("Последние заметки:")
+            for n in tool_output["latest_notes"]:
+                lines.append(
+                    f"- «{n.get('title', '')}» ({n.get('created_at', '')}): {n.get('content', '')}"
+                )
+
+        if tool_output.get("latest_action_items"):
+            lines.append("Открытые задачи:")
+            for ai in tool_output["latest_action_items"]:
+                due = f" (до {ai['due_date']})" if ai.get("due_date") else ""
+                lines.append(f"- {ai.get('title', '')}{due}")
+
+        if tool_output.get("scheduled_calendar_events"):
+            lines.append("Запланированные события в календаре:")
+            for ev in tool_output["scheduled_calendar_events"]:
+                ev_dur = ev.get("duration_minutes", 60)
+                lines.append(
+                    f"- {ev.get('summary', '')} — {ev.get('start_iso', '')} ({ev_dur} мин.)"
+                )
+
+        return "\n".join(lines) if lines else json.dumps(tool_output, ensure_ascii=False)
 
     @staticmethod
     def _parse_structured_route(content: str) -> dict[str, Any] | None:

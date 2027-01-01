@@ -369,3 +369,88 @@ async def test_dual_scale_lora_toggles_between_routing_and_meeting_synthesis(
     # Pass 1 (routing) MUST force Base 0.0; Pass 2 (search_memory synthesis) MUST switch to 0.75!
     assert recorded_scales == [0.0, 0.75]
 
+
+def test_memory_context_compaction_prunes_tail_noise_and_dedups_facts(tmp_path: Path) -> None:
+    from brain.agent import VoiceAgentLoop
+    from tools.memory import MemorySearchTool, _deduplicate_facts
+
+    # Near-duplicate facts should collapse so unique NDA/KP facts survive compact slicing
+    deduped = _deduplicate_facts(
+        [
+            {"fact": "С января начнется работа по обучению", "status": "confirmed"},
+            {"fact": "Работа по обучению начнется в январе", "status": "confirmed"},
+            {"fact": "Подписать договор о неразглашении и направить КП", "status": "confirmed"},
+        ]
+    )
+    assert len(deduped) == 2
+    assert "неразглашении" in deduped[1]["fact"]
+
+    db = Database(tmp_path / "compact.db")
+    db.init_schema()
+    emb = LocalFallbackEmbedder()
+    reranker = _ReverseScoreReranker(target="профит")
+    rag = HybridRagStore(db, embedder=emb, reranker=reranker, rerank_candidates_k=10)
+    rag.index_chunk(
+        source_type="meeting_segment",
+        source_id="m1",
+        title="Встреча",
+        content="Спикер 1: Работаем на системе Профит, не 1С.",
+        metadata={"date": "2026-12-28"},
+    )
+    rag.index_chunk(
+        source_type="meeting_segment",
+        source_id="m1",
+        title="Встреча",
+        content="Спикер 2: Система Профит локальная, без 1С тяжело сводить цеха.",
+        metadata={"date": "2026-12-28"},
+    )
+    rag.index_chunk(
+        source_type="meeting_chapter",
+        source_id="m1",
+        title="Встреча — Глава 2",
+        content="Глава 2: Общий пересказ с шумом про 1С без точного названия.",
+        metadata={"date": "2026-12-28"},
+    )
+    rag.index_chunk(
+        source_type="meeting_segment",
+        source_id="m1",
+        title="Встреча",
+        content="Совершенно посторонняя реплика про кофе и парковку.",
+        metadata={"date": "2026-12-28"},
+    )
+
+    mem = MemorySearchTool(rag, repository=StorageRepository(db))
+    out = mem.execute(
+        {"query": "учётная система", "source_filter": "meetings", "sort_by": "relevance"}
+    )
+    assert len(out["results"]) == 2
+    assert all(r["source_type"] == "meeting_segment" for r in out["results"])
+    assert not out.get("low_confidence")
+
+    # Plain-text synthesis formatting strips UUIDs and raw JSON keys
+    rendered = VoiceAgentLoop._format_tool_output_for_synthesis("search_memory", out)
+    assert "(прямая реплика, 2026-12-28)" in rendered
+    assert "source_id" not in rendered
+    assert "Профит" in rendered
+
+    # Narrow source_filter='notes' with only low-score noise gracefully falls back to 'all'
+    rag.index_chunk(
+        source_type="note",
+        source_id="n1",
+        title="Список покупок",
+        content="Купить молоко и хлеб вечером.",
+        metadata={"date": "2026-12-28"},
+    )
+    out_fb = mem.execute(
+        {"query": "Профит", "source_filter": "notes", "sort_by": "relevance"}
+    )
+    assert len(out_fb["results"]) >= 1
+    assert "Профит" in out_fb["results"][0]["content"]
+
+    # Generic recap meta-words under sort_by='newest' normalize to full recap (no bogus search)
+    from tools.memory import _is_generic_recap_query
+
+    assert _is_generic_recap_query("обсуждали") is True
+    assert _is_generic_recap_query("прошлой встрече") is True
+    assert _is_generic_recap_query("168 постановление") is False
+
