@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Benchmark Parakeet-TDT-0.6b-v3 (INT8 ONNX) vs faster-whisper on WAV fixtures.
+"""Benchmark Telegram TinyASR (INT4 Zipformer) vs faster-whisper on WAV fixtures.
 
 Usage examples:
     uv run python scripts/benchmark_stt.py --generate-fixtures \\
-        --engines parakeet_tdt_v3 faster_whisper
+        --engines tinyasr faster_whisper
     uv run python scripts/benchmark_stt.py --fixtures tests/fixtures --whisper-model large-v3-turbo
 """
 
@@ -23,7 +23,7 @@ from pathlib import Path
 import psutil
 
 from voice.stt.base import BaseTranscriber, load_audio_mono_16k
-from voice.stt.parakeet import ParakeetTranscriber
+from voice.stt.tinyasr import TinyAsrTranscriber
 from voice.stt.whisper import FasterWhisperTranscriber
 
 DEFAULT_FIXTURES_DIR = Path("tests/fixtures")
@@ -159,22 +159,16 @@ def build_transcriber(
     *,
     language: str,
     device: str,
-    parakeet_model_dir: Path | None,
-    parakeet_quantization: str | None,
+    tinyasr_dir: Path,
+    tinyasr_model: str,
     whisper_model: str,
     whisper_compute_type: str,
 ) -> BaseTranscriber:
-    if engine == "parakeet_tdt_v3":
-        local_dir = (
-            parakeet_model_dir
-            if parakeet_model_dir and parakeet_model_dir.exists()
-            else None
-        )
-        return ParakeetTranscriber(
-            model_dir=local_dir,
+    if engine == "tinyasr":
+        return TinyAsrTranscriber(
+            model_dir=tinyasr_dir,
+            model_file=tinyasr_model,
             language=language,
-            quantization=parakeet_quantization,
-            device=device,
         )
     if engine == "faster_whisper":
         return FasterWhisperTranscriber(
@@ -280,7 +274,7 @@ def format_markdown_report(reports: list[EngineBenchmarkReport]) -> str:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Benchmark Parakeet-TDT-0.6b-v3 INT8 ONNX vs faster-whisper on WAV fixtures."
+        description="Benchmark Telegram TinyASR INT4 vs faster-whisper on WAV fixtures."
     )
     parser.add_argument(
         "--fixtures",
@@ -291,8 +285,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--engines",
         nargs="+",
-        choices=["parakeet_tdt_v3", "faster_whisper"],
-        default=["parakeet_tdt_v3", "faster_whisper"],
+        choices=["tinyasr", "faster_whisper"],
+        default=["tinyasr", "faster_whisper"],
         help="STT engines to benchmark.",
     )
     parser.add_argument("--language", default="ru", help="Target language code (default: ru).")
@@ -303,18 +297,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Execution device preference.",
     )
     parser.add_argument(
-        "--parakeet-model-dir",
+        "--tinyasr-dir",
         type=Path,
-        default=Path("./models/parakeet-tdt-0.6b-v3-int8-onnx"),
-        help=(
-            "Optional local Parakeet ONNX directory "
-            "(falls back to HuggingFace download via onnx-asr)."
-        ),
+        default=Path("./models/tinyasr"),
+        help="Directory with libtinyasr, .tzf model, and silero_vad.onnx.",
     )
     parser.add_argument(
-        "--parakeet-quantization",
-        default="int8",
-        help="Quantization for Parakeet ONNX (default: int8).",
+        "--tinyasr-model",
+        default="en-ru-uk.tzf",
+        help="TinyASR model pack filename (default: en-ru-uk.tzf).",
     )
     parser.add_argument(
         "--whisper-model",
@@ -372,8 +363,8 @@ def main(argv: list[str] | None = None) -> int:
             engine,
             language=args.language,
             device=args.device,
-            parakeet_model_dir=args.parakeet_model_dir,
-            parakeet_quantization=args.parakeet_quantization,
+            tinyasr_dir=args.tinyasr_dir,
+            tinyasr_model=args.tinyasr_model,
             whisper_model=args.whisper_model,
             whisper_compute_type=args.whisper_compute_type,
         )

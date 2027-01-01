@@ -200,7 +200,7 @@ class MeetingAudioWriter:
 
 
 class MeetingSessionManager:
-    """Manages MEETING_RECORDING -> chunked Parakeet+Sortformer -> MEETING_PROCESSING -> IDLE."""
+    """Manages MEETING_RECORDING -> chunked TinyASR+Sortformer -> MEETING_PROCESSING -> IDLE."""
 
     def __init__(
         self,
@@ -282,6 +282,7 @@ class MeetingSessionManager:
 
         diarizer = self._get_or_init_diarizer(dual_channel=dual)
         diarizer.reset()
+        self._sync_stt_glossary(title=default_title)
 
         channels = ("room", "remote") if dual else ("room",)
         self._buffers = {
@@ -394,7 +395,7 @@ class MeetingSessionManager:
         """Import an external audio recording (.wav/.mp3/.m4a/.ogg/.opus) and schedule processing.
 
         Converts audio to 16 kHz mono WAV into data/audio/<meeting_id>.wav, then runs
-        Parakeet STT + Diarizer + Aligner + MeetingPostProcessor asynchronously in background.
+        STT + Diarizer + Aligner + MeetingPostProcessor asynchronously in background.
         """
         import shutil
         import subprocess
@@ -481,6 +482,8 @@ class MeetingSessionManager:
 
             diarizer = self._get_or_init_diarizer(dual_channel=False)
             diarizer.reset()
+            meeting_rec = self.repo.get_meeting(meeting_id)
+            self._sync_stt_glossary(title=meeting_rec.title if meeting_rec else "")
 
             for offset in range(0, len(audio), chunk_samples):
                 piece = audio[offset : offset + chunk_samples]
@@ -512,6 +515,18 @@ class MeetingSessionManager:
         except Exception as exc:
             logger.exception("Imported meeting transcription failed for %s", meeting_id)
             self.repo.update_meeting(meeting_id, status="failed", error_message=str(exc))
+
+    def _sync_stt_glossary(self, *, title: str = "") -> None:
+        """Pass existing SQLite glossary terms into STT decoder context biasing."""
+        try:
+            stt = self.model_manager.get_stt()
+            glossary = self.repo.list_glossary_terms()
+            stt.set_context(
+                title=title,
+                terms=[t.canonical for t in glossary],
+            )
+        except Exception:
+            logger.debug("Skipping STT glossary sync", exc_info=True)
 
     async def _process_chunk(
         self,

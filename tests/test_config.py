@@ -16,7 +16,7 @@ def test_load_example_config() -> None:
     assert cfg.app.name == "PrivateDeskAI"
     assert cfg.app.memory_profile == "8gb_target"
     assert cfg.app.ram_budget_mb == 5200
-    assert cfg.models.stt.engine == "parakeet_tdt_v3"
+    assert cfg.models.stt.engine == "tinyasr"
     assert cfg.models.stt.language == "ru"
     assert cfg.models.llm.model_name == "Qwen3-4B-Q4_K_M"
     assert cfg.models.llm.ctx_size == 8192

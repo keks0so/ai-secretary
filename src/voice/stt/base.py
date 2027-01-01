@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,23 +36,32 @@ class TranscriptionResult:
         return self.elapsed_sec / self.duration_sec
 
 
+def resample_mono_16k(
+    data: np.ndarray,
+    sample_rate: int,
+    target_sr: int = 16000,
+) -> np.ndarray:
+    """Convert waveform to contiguous 1D float32 mono and resample to target_sr if needed."""
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=1, dtype=np.float32)
+    if sample_rate != target_sr and len(arr) > 0:
+        duration = len(arr) / float(sample_rate)
+        new_len = max(1, int(round(duration * target_sr)))
+        old_idx = np.linspace(0.0, len(arr) - 1, num=len(arr), dtype=np.float64)
+        new_idx = np.linspace(0.0, len(arr) - 1, num=new_len, dtype=np.float64)
+        arr = np.interp(new_idx, old_idx, arr).astype(np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
 def load_audio_mono_16k(audio_path: str | Path, target_sr: int = 16000) -> tuple[np.ndarray, int]:
     """Read an audio file as float32 mono array and resample to 16 kHz if needed."""
     data, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
-    if data.ndim > 1:
-        data = np.mean(data, axis=1, dtype=np.float32)
-    if sr != target_sr and len(data) > 0:
-        duration = len(data) / float(sr)
-        new_len = max(1, int(round(duration * target_sr)))
-        old_idx = np.linspace(0.0, len(data) - 1, num=len(data), dtype=np.float64)
-        new_idx = np.linspace(0.0, len(data) - 1, num=new_len, dtype=np.float64)
-        data = np.interp(new_idx, old_idx, data).astype(np.float32)
-        sr = target_sr
-    return np.ascontiguousarray(data, dtype=np.float32), sr
+    return resample_mono_16k(data, sr, target_sr=target_sr), target_sr
 
 
 class BaseTranscriber(ABC):
-    """Common interface for local STT engines (Parakeet ONNX / faster-whisper)."""
+    """Common interface for local STT engines (TinyASR / faster-whisper)."""
 
     engine_name: str = "base"
 
@@ -72,20 +82,30 @@ class BaseTranscriber(ABC):
         audio, sr = load_audio_mono_16k(audio_path)
         return self.transcribe_array(audio, sample_rate=sr, language=language)
 
+    def set_context(  # noqa: B027
+        self,
+        *,
+        title: str = "",
+        terms: Sequence[str] = (),
+        score: float = 1.5,
+    ) -> None:
+        """Optional decoder context biasing hook (no-op when unsupported by engine)."""
+
     def unload(self) -> None:  # noqa: B027
         """Release model weights from memory (optional override)."""
 
 
 def create_transcriber(cfg: SttModelConfig) -> BaseTranscriber:
     """Instantiate STT engine from config.yaml in one place."""
-    if cfg.engine == "parakeet_tdt_v3":
-        from voice.stt.parakeet import ParakeetTranscriber
+    if cfg.engine == "tinyasr":
+        from voice.stt.tinyasr import TinyAsrTranscriber
 
-        local_dir = cfg.parakeet_model_dir if cfg.parakeet_model_dir.exists() else None
-        return ParakeetTranscriber(
-            model_dir=local_dir,
+        return TinyAsrTranscriber(
+            model_dir=cfg.tinyasr_dir,
+            model_file=cfg.tinyasr_model,
             language=cfg.language,
-            device=cfg.device,
+            threads=cfg.tinyasr_threads,
+            beam=cfg.tinyasr_beam,
         )
     if cfg.engine == "faster_whisper":
         from voice.stt.whisper import FasterWhisperTranscriber

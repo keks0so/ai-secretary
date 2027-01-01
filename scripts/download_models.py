@@ -54,12 +54,15 @@ MODEL_CATALOG: tuple[ModelAsset, ...] = (
         approx_size_mb=65,
     ),
     ModelAsset(
-        key="stt_parakeet",
-        description="NVIDIA Parakeet-TDT-0.6b-v3 INT8 ONNX (via onnx-asr cache, ~660 MB)",
-        repo_id="istupakov/parakeet-tdt-0.6b-v3-onnx",
-        files=(),
-        target_subdir="parakeet-tdt-0.6b-v3-int8-onnx",
-        approx_size_mb=660,
+        key="stt_tinyasr",
+        description=(
+            "Telegram TinyASR en-ru-uk INT4 + Silero VAD (~38 MB; "
+            "build lib via scripts/build_tinyasr.sh)"
+        ),
+        repo_id="TelegramMessenger/TinyASR",
+        files=("models/en-ru-uk.tzf.gz", "models/silero_vad.onnx.gz"),
+        target_subdir="tinyasr",
+        approx_size_mb=38,
     ),
 )
 
@@ -77,13 +80,7 @@ def download_asset(asset: ModelAsset, models_dir: Path, *, dry_run: bool = False
         return planned
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    if asset.key == "stt_parakeet":
-        import onnx_asr
-
-        print("[download] Warming onnx-asr cache for nemo-parakeet-tdt-0.6b-v3 (int8)...")
-        onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8")
-        return [target_dir]
-
+    import gzip
     import shutil
 
     from huggingface_hub import hf_hub_download
@@ -92,8 +89,14 @@ def download_asset(asset: ModelAsset, models_dir: Path, *, dry_run: bool = False
     for filename in asset.files:
         print(f"[download] {asset.repo_id}/{filename} -> {target_dir}")
         cached_path = Path(hf_hub_download(repo_id=asset.repo_id, filename=filename))
-        dest = target_dir / Path(filename).name
-        shutil.copy2(cached_path, dest)
+        raw_name = Path(filename).name
+        if raw_name.endswith(".gz"):
+            dest = target_dir / raw_name[:-3]
+            with gzip.open(cached_path, "rb") as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        else:
+            dest = target_dir / raw_name
+            shutil.copy2(cached_path, dest)
         downloaded.append(dest)
     return downloaded
 

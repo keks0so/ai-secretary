@@ -11,5 +11,5 @@ Optional reference transcripts with matching `.txt` filenames (`ru_clean.txt`, e
 On macOS, you can generate synthetic starter fixtures automatically via:
 
 ```bash
-uv run python scripts/benchmark_stt.py --generate-fixtures --engines parakeet_tdt_v3 faster_whisper
+uv run python scripts/benchmark_stt.py --generate-fixtures --engines tinyasr faster_whisper
 ```

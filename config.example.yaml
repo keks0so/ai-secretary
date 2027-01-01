@@ -31,9 +31,12 @@ models:
     threshold: 0.55
 
   stt:
-    engine: "parakeet_tdt_v3"      # "parakeet_tdt_v3" | "faster_whisper"
+    engine: "tinyasr"              # "tinyasr" | "faster_whisper"
     language: "ru"
-    parakeet_model_dir: "./models/parakeet-tdt-0.6b-v3-int8-onnx"
+    tinyasr_dir: "./models/tinyasr"
+    tinyasr_model: "en-ru-uk.tzf"
+    tinyasr_threads: 4
+    tinyasr_beam: 4
     whisper_model: "large-v3-turbo"
     device: "auto"                 # "cpu" | "cuda" | "coreml" | "auto"
 

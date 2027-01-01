@@ -228,6 +228,7 @@ class VoiceAssistantOrchestrator:
         self._stop_event = asyncio.Event()
         self._audio_queue: asyncio.Queue[AudioFrame] | None = None
         self._post_worker_task: asyncio.Task[None] | None = None
+        self._stt_glossary_sig: tuple[int, str] | None = None
 
         self.hardware.on_action(self._on_hardware_action)
         self.event_bus.subscribe(TimerFiredEvent, self._on_timer_fired)
@@ -353,7 +354,7 @@ class VoiceAssistantOrchestrator:
             if not self._custom_wakeword_injected and self._wakeword_engine == "push_to_talk":
                 return None
 
-            # Mode B: Russian Name-Gate ("Виктор, ...") via Silero VAD + fast Parakeet STT
+            # Mode B: Russian Name-Gate ("Виктор, ...") via Silero VAD + fast TinyASR STT
             if not self._custom_wakeword_injected and self._wakeword_engine == "name_gate":
                 if state == DeviceState.SPEAKING or time.monotonic() < self._ignore_mic_until:
                     return None
@@ -415,6 +416,24 @@ class VoiceAssistantOrchestrator:
 
         return None
 
+    def _get_configured_stt(self):
+        """Return STT engine with wake-name, stop words, and SQLite glossary biasing synced."""
+        stt = self.model_manager.get_stt()
+        glossary = self.repo.list_glossary_terms()
+        sig = (len(glossary), glossary[-1].canonical if glossary else "")
+        if sig != self._stt_glossary_sig:
+            terms = [
+                self._assistant_name,
+                *self._wakeword_aliases,
+                "стоп",
+                "хватит",
+                "замолчи",
+                *(t.canonical for t in glossary),
+            ]
+            stt.set_context(title=self._assistant_name, terms=terms)
+            self._stt_glossary_sig = sig
+        return stt
+
     async def _handle_ambient_utterance(
         self,
         utterance: np.ndarray,
@@ -425,7 +444,7 @@ class VoiceAssistantOrchestrator:
         if len(utterance) < int(sample_rate * 0.25):
             return None
 
-        stt = self.model_manager.get_stt()
+        stt = self._get_configured_stt()
         transcription = await asyncio.to_thread(
             stt.transcribe_array,
             utterance,
@@ -518,7 +537,7 @@ class VoiceAssistantOrchestrator:
         await self.state_machine.transition(DeviceState.THINKING, reason="vad_endpoint")
         self.hardware.set_led_state(DeviceState.THINKING.value)
 
-        stt = self.model_manager.get_stt()
+        stt = self._get_configured_stt()
         transcription = await asyncio.to_thread(
             stt.transcribe_array,
             utterance,
@@ -598,7 +617,7 @@ class VoiceAssistantOrchestrator:
         check_interval_sec = 0.45
         start_ts = time.monotonic()
         last_check_ts = start_ts
-        stt = self.model_manager.get_stt()
+        stt = self._get_configured_stt()
 
         try:
             while not play_task.done() and not self._stop_event.is_set():

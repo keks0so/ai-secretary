@@ -14,7 +14,7 @@ from voice.stt.base import (
     create_transcriber,
     load_audio_mono_16k,
 )
-from voice.stt.parakeet import ParakeetTranscriber, _tokens_to_words
+from voice.stt.tinyasr import TinyAsrTranscriber, _parse_tinyasr_words
 from voice.stt.whisper import FasterWhisperTranscriber
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -56,24 +56,51 @@ class DummyTranscriber(BaseTranscriber):
 
 
 def test_create_transcriber_factory_switch() -> None:
-    t_parakeet = create_transcriber(SttModelConfig(engine="parakeet_tdt_v3"))
+    t_tiny = create_transcriber(SttModelConfig(engine="tinyasr"))
     t_whisper = create_transcriber(SttModelConfig(engine="faster_whisper"))
 
-    assert isinstance(t_parakeet, ParakeetTranscriber)
+    assert isinstance(t_tiny, TinyAsrTranscriber)
     assert isinstance(t_whisper, FasterWhisperTranscriber)
 
 
-def test_tokens_to_words_merges_sentencepiece_subwords() -> None:
-    tokens = ["▁Привет", "▁Кубер", "нетис", "▁KPI"]
-    starts = [0.0, 0.5, 0.7, 1.1]
-    ends = [0.4, 0.7, 1.0, 1.4]
-
-    words = _tokens_to_words(tokens, starts, ends)
-    assert [(w.word, w.start_sec, w.end_sec) for w in words] == [
-        ("Привет", 0.0, 0.4),
-        ("Кубернетис", 0.5, 1.0),
-        ("KPI", 1.1, 1.4),
+def test_parse_tinyasr_words_merges_join_punctuation() -> None:
+    raw = [
+        {"text": "Привет", "start": 0.0, "end": 0.4},
+        {"text": ",", "start": 0.4, "end": 0.45, "join": True},
+        {"text": "Профит", "start": 0.5, "end": 0.9},
+        {"text": ".", "start": 0.9, "end": 0.95, "join": True},
     ]
+
+    text, words = _parse_tinyasr_words(raw)
+    assert text == "Привет, Профит."
+    assert [(w.word, w.start_sec, w.end_sec) for w in words] == [
+        ("Привет,", 0.0, 0.45),
+        ("Профит.", 0.5, 0.95),
+    ]
+
+
+def test_tinyasr_live_smoke_and_context_biasing() -> None:
+    stt = TinyAsrTranscriber(model_dir=Path("./models/tinyasr"), language="ru", threads=2, beam=4)
+    stt.set_context(title="Виктор", terms=["Профит", "СЭД", "профит", "1С"])
+    assert stt._ctx_title == "Виктор"
+    assert stt._ctx_desc == "Профит, СЭД, 1С"
+
+    if stt.lib_path.exists() and stt.model_path.exists() and stt.vad_path.exists():
+        # Pure silence returns empty string without error
+        empty = stt.transcribe_array(np.zeros(16000, dtype=np.float32), sample_rate=16000)
+        assert empty.text == ""
+        assert empty.engine == "tinyasr"
+
+        # Real meeting clip if available in local data/
+        meeting_wav = Path("data/audio/e328859b-5860-4825-93b7-07de2d5c0e9a.wav")
+        if meeting_wav.exists():
+            audio, sr = load_audio_mono_16k(meeting_wav)
+            snippet = audio[int(350 * sr) : int(376 * sr)]
+            res = stt.transcribe_array(snippet, sample_rate=sr, language="ru")
+            assert "профит" in res.text.lower()
+            assert "1с" in res.text.lower()
+            assert len(res.words) > 20
+        stt.unload()
 
 
 def test_load_audio_mono_16k_resamples_stereo(tmp_path: Path) -> None:

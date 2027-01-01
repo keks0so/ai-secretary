@@ -43,9 +43,12 @@ class WakeWordModelConfig(BaseModel):
 
 
 class SttModelConfig(BaseModel):
-    engine: Literal["parakeet_tdt_v3", "faster_whisper"] = "parakeet_tdt_v3"
+    engine: Literal["tinyasr", "faster_whisper"] = "tinyasr"
     language: str = "ru"
-    parakeet_model_dir: Path = Path("./models/parakeet-tdt-0.6b-v3-int8-onnx")
+    tinyasr_dir: Path = Path("./models/tinyasr")
+    tinyasr_model: str = "en-ru-uk.tzf"
+    tinyasr_threads: int = Field(default=4, ge=1, le=16)
+    tinyasr_beam: int = Field(default=4, ge=1, le=8)
     whisper_model: str = "large-v3-turbo"
     device: Literal["cpu", "cuda", "coreml", "auto"] = "auto"
 
